@@ -18,7 +18,9 @@ const firebaseConfig = {
 };
 
 const app = initializeApp(firebaseConfig);
-const firestoreDatabaseId = import.meta.env.VITE_FIREBASE_DATABASE_ID?.trim() || undefined;
+const firestoreDatabaseId =
+  import.meta.env.VITE_FIREBASE_DATABASE_ID?.trim() ||
+  'ai-studio-remixmeuappmerca-f420f6c7-a3b4-4703-b243-b7933f97055c';
 
 function createFirestoreInstance(): Firestore {
   try {
@@ -28,7 +30,7 @@ function createFirestoreInstance(): Firestore {
       firestoreDatabaseId,
     );
   } catch {
-    return firestoreDatabaseId ? getFirestore(app, firestoreDatabaseId) : getFirestore(app);
+    return getFirestore(app, firestoreDatabaseId);
   }
 }
 
