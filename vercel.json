@@ -15,7 +15,7 @@
   "rewrites": [
     {
       "source": "/__/auth/(.*)",
-      "destination": "https://app--financas.firebaseapp.com/__/auth/$1"
+      "destination": "https://meu-app-mercado-88dbc.firebaseapp.com/__/auth/$1"
     },
     {
       "source": "/api/(.*)",
