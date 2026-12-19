@@ -196,6 +196,24 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidCategory(data) {
+      return data.keys().hasAll([
+          'householdId', 'name', 'normalizedName', 'description',
+          'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'householdId', 'name', 'normalizedName', 'description',
+          'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.householdId is string && isValidId(data.householdId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.normalizedName is string && data.normalizedName.size() >= 1 && data.normalizedName.size() <= 60 &&
+        data.description is string && data.description.size() <= 160 &&
+        data.createdBy is string && isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection: /users/{userId} (PII strictly isolated to owner)
     // -------------------------------------------------------------------------
@@ -507,6 +525,42 @@ service cloud.firestore {
         allow delete: if isVerified() &&
           isValidId(householdId) &&
           isValidId(supermarketId) &&
+          isHouseholdMember(householdId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /households/{householdId}/categories/{categoryId}
+      // -----------------------------------------------------------------------
+      match /categories/{categoryId} {
+        allow get: if isSignedIn() && isValidId(householdId) && isValidId(categoryId) && isHouseholdMember(householdId);
+        allow list: if isSignedIn() && isHouseholdMember(householdId);
+
+        allow create: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(categoryId) &&
+          isValidCategory(incoming()) &&
+          incoming().householdId == householdId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isHouseholdMember(householdId);
+
+        allow update: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(categoryId) &&
+          isValidCategory(incoming()) &&
+          incoming().householdId == existing().householdId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isHouseholdMember(householdId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'normalizedName', 'description', 'updatedAt'
+          ]);
+
+        allow delete: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(categoryId) &&
           isHouseholdMember(householdId);
       }
     }

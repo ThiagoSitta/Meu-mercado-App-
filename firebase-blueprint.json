@@ -492,6 +492,54 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ProductCategory": {
+      "title": "ProductCategory",
+      "description": "Custom or starter product category managed by household members for organizing catalog items.",
+      "type": "object",
+      "properties": {
+        "householdId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "normalizedName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "householdId",
+        "name",
+        "normalizedName",
+        "description",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -522,6 +570,10 @@
     "/households/{householdId}/supermarkets/{supermarketId}": {
       "schema": { "$ref": "#/entities/Supermarket" },
       "description": "Household supermarket directory auto-filled from receipts and editable by members."
+    },
+    "/households/{householdId}/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/ProductCategory" },
+      "description": "Household product categories managed in the Categories CRUD and used across catalog items."
     },
     "/invites/{inviteCode}": {
       "schema": { "$ref": "#/entities/HouseholdInvite" },

@@ -12,22 +12,27 @@ import {
   ShoppingBasket,
   Sparkles,
   Store,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
-import type { CatalogItem, ItemUnit, ShoppingItem } from '../types';
-import { ALLOWED_UNITS, ITEM_CATEGORIES } from '../types';
-import { formatBRL, normalizeEan, roundMoney } from '../utils/format';
+import type { CatalogItem, ItemUnit, ProductCategory, ShoppingItem } from '../types';
+import { ALLOWED_UNITS } from '../types';
+import { formatBRL, normalizeCategoryName, normalizeEan, roundMoney } from '../utils/format';
 import { compressImageToThumbnail } from '../utils/imageThumb';
 import { fetchProductPhotoFromWeb } from '../utils/productPhoto';
 
 interface Props {
   catalogItems: CatalogItem[];
   allListItems: ShoppingItem[];
+  categoryOptions: string[];
+  initialCategoryFilter?: string;
+  onClearCategoryFilter?: () => void;
   loading: boolean;
   hasActiveList: boolean;
   activeListTitle?: string;
-  onSwitchTab: (tab: 'catalog' | 'supermarkets') => void;
+  onSwitchTab: (tab: 'catalog' | 'categories' | 'supermarkets') => void;
+  onCreateCategory: (name: string) => Promise<ProductCategory>;
   onCreateItem: (input: {
     description: string;
     ean?: string;
@@ -60,10 +65,14 @@ type FilterMode = 'all' | 'with_ean' | 'no_ean' | 'no_photo';
 export const CatalogItemsView: React.FC<Props> = ({
   catalogItems,
   allListItems,
+  categoryOptions,
+  initialCategoryFilter = '',
+  onClearCategoryFilter,
   loading,
   hasActiveList,
   activeListTitle,
   onSwitchTab,
+  onCreateCategory,
   onCreateItem,
   onUpdateItem,
   onDeleteItem,
@@ -72,6 +81,7 @@ export const CatalogItemsView: React.FC<Props> = ({
 }) => {
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>(initialCategoryFilter);
   const [syncing, setSyncing] = useState(false);
   const [addingId, setAddingId] = useState<string | null>(null);
   const [confirmDeleteItem, setConfirmDeleteItem] = useState<CatalogItem | null>(null);
@@ -92,6 +102,18 @@ export const CatalogItemsView: React.FC<Props> = ({
   const [modalError, setModalError] = useState<string | null>(null);
   const [fetchingSinglePhoto, setFetchingSinglePhoto] = useState(false);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Inline quick-create category inside item modal
+  const [showNewCategoryInput, setShowNewCategoryInput] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState('');
+  const [creatingCategory, setCreatingCategory] = useState(false);
+
+  // Sync external category filter if navigated from CategoriesView
+  React.useEffect(() => {
+    if (initialCategoryFilter) {
+      setCategoryFilter(initialCategoryFilter);
+    }
+  }, [initialCategoryFilter]);
 
   // Batch internet photo fetch state
   const [batchFetching, setBatchFetching] = useState(false);
@@ -134,6 +156,16 @@ export const CatalogItemsView: React.FC<Props> = ({
       if (filterMode === 'with_ean' && item.ean.length < 4) return false;
       if (filterMode === 'no_ean' && item.ean.length >= 4) return false;
       if (filterMode === 'no_photo' && Boolean(item.photoThumb)) return false;
+      if (categoryFilter === '__none__') {
+        if (item.category.trim()) return false;
+      } else if (categoryFilter) {
+        if (
+          !item.category.trim() ||
+          normalizeCategoryName(item.category) !== normalizeCategoryName(categoryFilter)
+        ) {
+          return false;
+        }
+      }
       if (!q) return true;
       return (
         item.description.toLowerCase().includes(q) ||
@@ -142,17 +174,32 @@ export const CatalogItemsView: React.FC<Props> = ({
         item.category.toLowerCase().includes(q)
       );
     });
-  }, [catalogItems, search, filterMode]);
+  }, [catalogItems, search, filterMode, categoryFilter]);
+
+  const modalCategoryOptions = useMemo(() => {
+    const list = [...categoryOptions];
+    const current = category.trim();
+    if (
+      current &&
+      !list.some((c) => normalizeCategoryName(c) === normalizeCategoryName(current))
+    ) {
+      list.push(current);
+      list.sort((a, b) => a.localeCompare(b, 'pt-BR'));
+    }
+    return list;
+  }, [categoryOptions, category]);
 
   const openCreateModal = () => {
     setEditingItem(null);
     setDescription('');
     setEan('');
     setBrand('');
-    setCategory('');
+    setCategory(categoryFilter && categoryFilter !== '__none__' ? categoryFilter : '');
     setDefaultUnit('un');
     setLastUnitPrice('');
     setPhotoThumb('');
+    setShowNewCategoryInput(false);
+    setNewCategoryName('');
     setModalError(null);
     setModalOpen(true);
   };
@@ -166,8 +213,30 @@ export const CatalogItemsView: React.FC<Props> = ({
     setDefaultUnit(item.defaultUnit);
     setLastUnitPrice(item.lastUnitPrice > 0 ? String(item.lastUnitPrice) : '');
     setPhotoThumb(item.photoThumb || '');
+    setShowNewCategoryInput(false);
+    setNewCategoryName('');
     setModalError(null);
     setModalOpen(true);
+  };
+
+  const handleQuickCreateCategory = async () => {
+    const clean = newCategoryName.trim();
+    if (!clean) {
+      setModalError('Digite o nome da nova categoria.');
+      return;
+    }
+    setCreatingCategory(true);
+    setModalError(null);
+    try {
+      const created = await onCreateCategory(clean);
+      setCategory(created.name);
+      setNewCategoryName('');
+      setShowNewCategoryInput(false);
+    } catch (err) {
+      setModalError(err instanceof Error ? err.message : 'Não foi possível criar a categoria.');
+    } finally {
+      setCreatingCategory(false);
+    }
   };
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -367,23 +436,31 @@ export const CatalogItemsView: React.FC<Props> = ({
 
   return (
     <div className="space-y-5">
-      {/* Mobile Sub-navigation between Itens & Supermercados */}
-      <div className="lg:hidden grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-200/70">
+      {/* Mobile Sub-navigation between Itens, Categorias & Supermercados */}
+      <div className="lg:hidden grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-200/70">
         <button
           type="button"
           onClick={() => onSwitchTab('catalog')}
-          className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-white text-slate-900 shadow-xs text-xs font-semibold whitespace-nowrap"
+          className="min-h-[40px] inline-flex items-center justify-center gap-1 rounded-lg bg-white text-slate-900 shadow-xs text-xs font-semibold whitespace-nowrap"
         >
-          <Package className="w-4 h-4 text-emerald-600" />
-          Cadastro de Itens
+          <Package className="w-4 h-4 text-emerald-600 shrink-0" />
+          Itens
+        </button>
+        <button
+          type="button"
+          onClick={() => onSwitchTab('categories')}
+          className="min-h-[40px] inline-flex items-center justify-center gap-1 rounded-lg text-slate-600 text-xs font-medium whitespace-nowrap"
+        >
+          <Tag className="w-4 h-4 shrink-0" />
+          Categorias
         </button>
         <button
           type="button"
           onClick={() => onSwitchTab('supermarkets')}
-          className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg text-slate-600 text-xs font-medium whitespace-nowrap"
+          className="min-h-[40px] inline-flex items-center justify-center gap-1 rounded-lg text-slate-600 text-xs font-medium whitespace-nowrap"
         >
-          <Store className="w-4 h-4" />
-          Supermercados
+          <Store className="w-4 h-4 shrink-0" />
+          Mercados
         </button>
       </div>
 
@@ -523,19 +600,55 @@ export const CatalogItemsView: React.FC<Props> = ({
 
       {/* Search & Filters + List */}
       <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div className="relative flex-1 max-w-md">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar por nome, código EAN, marca ou categoria..."
-              className="w-full min-h-[42px] rounded-xl border border-slate-200 bg-white pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
-            />
+        <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 flex-1">
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Buscar por nome, código EAN, marca ou categoria..."
+                className="w-full min-h-[42px] rounded-xl border border-slate-200 bg-white pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <select
+                value={categoryFilter}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setCategoryFilter(val);
+                  if (!val && onClearCategoryFilter) onClearCategoryFilter();
+                }}
+                aria-label="Filtrar por categoria"
+                className="min-h-[42px] rounded-xl border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 focus:border-emerald-500 focus:outline-none"
+              >
+                <option value="">Todas as categorias</option>
+                <option value="__none__">Sem categoria</option>
+                {categoryOptions.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+              {categoryFilter && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCategoryFilter('');
+                    onClearCategoryFilter?.();
+                  }}
+                  title="Limpar filtro de categoria"
+                  className="min-h-[42px] min-w-[38px] flex items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-500 hover:text-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto self-start md:self-auto">
+          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto self-start lg:self-auto">
             {(
               [
                 { id: 'all', label: 'Todos' },
@@ -873,16 +986,29 @@ export const CatalogItemsView: React.FC<Props> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Categoria
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs font-medium text-slate-600">
+                      Categoria
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowNewCategoryInput((prev) => !prev);
+                        setModalError(null);
+                      }}
+                      className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 whitespace-nowrap"
+                    >
+                      <Plus className="w-3 h-3" />
+                      {showNewCategoryInput ? 'Fechar' : 'Nova categoria'}
+                    </button>
+                  </div>
                   <select
                     value={category}
                     onChange={(e) => setCategory(e.target.value)}
                     className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none"
                   >
                     <option value="">Sem categoria</option>
-                    {ITEM_CATEGORIES.map((cat) => (
+                    {modalCategoryOptions.map((cat) => (
                       <option key={cat} value={cat}>
                         {cat}
                       </option>
@@ -890,6 +1016,43 @@ export const CatalogItemsView: React.FC<Props> = ({
                   </select>
                 </div>
               </div>
+
+              {showNewCategoryInput && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 space-y-2">
+                  <div className="text-xs font-medium text-emerald-900">
+                    Cadastrar nova categoria
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      maxLength={60}
+                      value={newCategoryName}
+                      onChange={(e) => setNewCategoryName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleQuickCreateCategory();
+                        }
+                      }}
+                      placeholder="Ex: Orgânicos, Churrasco, Bebê..."
+                      className="flex-1 min-h-[40px] rounded-lg border border-emerald-200 bg-white px-3 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={creatingCategory}
+                      onClick={handleQuickCreateCategory}
+                      className="min-h-[40px] inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
+                    >
+                      {creatingCategory ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Plus className="w-3.5 h-3.5" />
+                      )}
+                      Criar
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-3">
                 <div>

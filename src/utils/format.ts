@@ -148,6 +148,20 @@ export function normalizeSupermarketName(name: string): string {
 }
 
 /**
+ * Normalizes a category name for deduplication (case/accent-insensitive).
+ */
+export function normalizeCategoryName(name: string): string {
+  const cleaned = name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (cleaned || name.toLowerCase().trim() || 'categoria').slice(0, 60);
+}
+
+/**
  * Cleans and optionally formats Brazilian CNPJ (14 digits -> XX.XXX.XXX/XXXX-XX).
  */
 export function sanitizeCnpj(raw: unknown): string {

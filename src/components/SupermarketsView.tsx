@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Search,
   Store,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
@@ -19,7 +20,7 @@ interface Props {
   supermarkets: Supermarket[];
   lists: ShoppingList[];
   loading: boolean;
-  onSwitchTab: (tab: 'catalog' | 'supermarkets') => void;
+  onSwitchTab: (tab: 'catalog' | 'categories' | 'supermarkets') => void;
   onCreateSupermarket: (input: {
     name: string;
     legalName?: string;
@@ -178,23 +179,31 @@ export const SupermarketsView: React.FC<Props> = ({
 
   return (
     <div className="space-y-5">
-      {/* Mobile Sub-navigation between Itens & Supermercados */}
-      <div className="lg:hidden grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-200/70">
+      {/* Mobile Sub-navigation between Itens, Categorias & Supermercados */}
+      <div className="lg:hidden grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-200/70">
         <button
           type="button"
           onClick={() => onSwitchTab('catalog')}
-          className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg text-slate-600 text-xs font-medium whitespace-nowrap"
+          className="min-h-[40px] inline-flex items-center justify-center gap-1 rounded-lg text-slate-600 text-xs font-medium whitespace-nowrap"
         >
-          <Package className="w-4 h-4" />
-          Cadastro de Itens
+          <Package className="w-4 h-4 shrink-0" />
+          Itens
+        </button>
+        <button
+          type="button"
+          onClick={() => onSwitchTab('categories')}
+          className="min-h-[40px] inline-flex items-center justify-center gap-1 rounded-lg text-slate-600 text-xs font-medium whitespace-nowrap"
+        >
+          <Tag className="w-4 h-4 shrink-0" />
+          Categorias
         </button>
         <button
           type="button"
           onClick={() => onSwitchTab('supermarkets')}
-          className="min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-lg bg-white text-slate-900 shadow-xs text-xs font-semibold whitespace-nowrap"
+          className="min-h-[40px] inline-flex items-center justify-center gap-1 rounded-lg bg-white text-slate-900 shadow-xs text-xs font-semibold whitespace-nowrap"
         >
-          <Store className="w-4 h-4 text-emerald-600" />
-          Supermercados
+          <Store className="w-4 h-4 text-emerald-600 shrink-0" />
+          Mercados
         </button>
       </div>
 

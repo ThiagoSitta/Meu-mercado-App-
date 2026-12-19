@@ -22,16 +22,19 @@ import type {
   ListSource,
   ListStatus,
   ParsedSupermarketMeta,
+  ProductCategory,
   ShoppingItem,
   ShoppingList,
   Supermarket,
   UserProfile,
 } from '../types';
+import { ITEM_CATEGORIES } from '../types';
 import {
   cnpjDigits,
   generateInviteCode,
   generateSafeId,
   generateVoiceToken,
+  normalizeCategoryName,
   normalizeEan,
   normalizeProductKey,
   normalizeSupermarketName,
@@ -828,6 +831,7 @@ export async function upsertCatalogItemsFromEntries(
   entries: Array<{
     description: string;
     ean?: string;
+    category?: string;
     unit: ItemUnit;
     unitPrice: number;
     photoThumb?: string;
@@ -844,7 +848,15 @@ export async function upsertCatalogItemsFromEntries(
   // Deduplicate incoming entries within the same batch
   const deduped = new Map<
     string,
-    { description: string; normalizedKey: string; ean: string; unit: ItemUnit; unitPrice: number; photoThumb: string }
+    {
+      description: string;
+      normalizedKey: string;
+      ean: string;
+      category?: string;
+      unit: ItemUnit;
+      unitPrice: number;
+      photoThumb: string;
+    }
   >();
 
   for (const raw of entries) {
@@ -854,10 +866,13 @@ export async function upsertCatalogItemsFromEntries(
     const ean = normalizeEan(raw.ean);
     const key = ean.length >= 4 ? `ean:${ean}` : `name:${normalizedKey}`;
     const prev = deduped.get(key);
+    const incomingCategory =
+      raw.category !== undefined ? raw.category.trim().slice(0, 60) : prev?.category;
     deduped.set(key, {
       description: prev?.description || description,
       normalizedKey,
       ean: ean || prev?.ean || '',
+      category: incomingCategory,
       unit: normalizeUnit(raw.unit),
       unitPrice: roundMoney(raw.unitPrice) > 0 ? roundMoney(raw.unitPrice) : (prev?.unitPrice ?? 0),
       photoThumb: (raw.photoThumb || prev?.photoThumb || '').slice(0, 25000),
@@ -878,19 +893,26 @@ export async function upsertCatalogItemsFromEntries(
       const nextPrice = entry.unitPrice > 0 ? entry.unitPrice : existing.lastUnitPrice;
       const nextEan = existing.ean || entry.ean;
       const nextPhoto = existing.photoThumb || entry.photoThumb;
+      const nextCategory =
+        entry.category !== undefined ? entry.category : existing.category;
       const changed =
         nextPrice !== existing.lastUnitPrice ||
         nextEan !== existing.ean ||
-        nextPhoto !== existing.photoThumb;
+        nextPhoto !== existing.photoThumb ||
+        nextCategory !== existing.category;
       if (changed) {
         ops.push(() => {
-          batch.update(doc(db, 'households', householdId, 'catalogItems', existing.id), {
+          const payload: Record<string, unknown> = {
             lastUnitPrice: nextPrice,
             ean: nextEan,
             photoThumb: nextPhoto,
             defaultUnit: existing.defaultUnit,
             updatedAt: serverTimestamp(),
-          });
+          };
+          if (nextCategory !== existing.category) {
+            payload.category = nextCategory;
+          }
+          batch.update(doc(db, 'households', householdId, 'catalogItems', existing.id), payload);
         });
         updated += 1;
       }
@@ -903,7 +925,7 @@ export async function upsertCatalogItemsFromEntries(
           normalizedKey: entry.normalizedKey,
           ean: entry.ean,
           brand: '',
-          category: '',
+          category: entry.category ?? '',
           defaultUnit: entry.unit,
           lastUnitPrice: entry.unitPrice,
           photoThumb: entry.photoThumb,
@@ -922,6 +944,215 @@ export async function upsertCatalogItemsFromEntries(
     ops.forEach((fn) => fn());
     await batch.commit();
     return { created, updated };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Categories (Cadastro de Categorias)
+// -----------------------------------------------------------------------------
+
+export async function createCategory(
+  householdId: string,
+  uid: string,
+  input: {
+    name: string;
+    description?: string;
+  },
+  existingCategories: ProductCategory[] = [],
+  options?: { returnExistingIfDuplicate?: boolean },
+): Promise<ProductCategory> {
+  const name = input.name.trim().slice(0, 60);
+  if (!name) throw new Error('Informe o nome da categoria.');
+  const normalizedName = normalizeCategoryName(name);
+  const existing = existingCategories.find((c) => c.normalizedName === normalizedName);
+  if (existing) {
+    if (options?.returnExistingIfDuplicate) return existing;
+    throw new Error(`A categoria "${existing.name}" já está cadastrada.`);
+  }
+
+  const categoryId = generateSafeId('ctg');
+  const path = `households/${householdId}/categories/${categoryId}`;
+  const description = (input.description || '').trim().slice(0, 160);
+
+  try {
+    await setDoc(doc(db, 'households', householdId, 'categories', categoryId), {
+      householdId,
+      name,
+      normalizedName,
+      description,
+      createdBy: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      id: categoryId,
+      householdId,
+      name,
+      normalizedName,
+      description,
+      createdBy: uid,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateCategory(
+  householdId: string,
+  category: ProductCategory,
+  updates: {
+    name: string;
+    description: string;
+  },
+  existingCategories: ProductCategory[] = [],
+  catalogItems: CatalogItem[] = [],
+): Promise<number> {
+  const name = updates.name.trim().slice(0, 60);
+  if (!name) throw new Error('Informe o nome da categoria.');
+  const normalizedName = normalizeCategoryName(name);
+  const duplicate = existingCategories.find(
+    (c) => c.id !== category.id && c.normalizedName === normalizedName,
+  );
+  if (duplicate) {
+    throw new Error(`Já existe outra categoria chamada "${duplicate.name}".`);
+  }
+
+  const path = `households/${householdId}/categories/${category.id}`;
+  const description = updates.description.trim().slice(0, 160);
+  const affectedCatalog =
+    name !== category.name
+      ? catalogItems
+          .filter(
+            (item) =>
+              item.category &&
+              normalizeCategoryName(item.category) === category.normalizedName,
+          )
+          .slice(0, 300)
+      : [];
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'households', householdId, 'categories', category.id), {
+      name,
+      normalizedName,
+      description,
+      updatedAt: serverTimestamp(),
+    });
+
+    for (const item of affectedCatalog) {
+      batch.update(doc(db, 'households', householdId, 'catalogItems', item.id), {
+        category: name,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    return affectedCatalog.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCategory(
+  householdId: string,
+  category: ProductCategory,
+  catalogItems: CatalogItem[] = [],
+): Promise<number> {
+  const path = `households/${householdId}/categories/${category.id}`;
+  const affectedCatalog = catalogItems
+    .filter(
+      (item) =>
+        item.category &&
+        normalizeCategoryName(item.category) === category.normalizedName,
+    )
+    .slice(0, 300);
+
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'households', householdId, 'categories', category.id));
+    for (const item of affectedCatalog) {
+      batch.update(doc(db, 'households', householdId, 'catalogItems', item.id), {
+        category: '',
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return affectedCatalog.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function seedDefaultCategories(
+  householdId: string,
+  uid: string,
+  existingCategories: ProductCategory[] = [],
+): Promise<number> {
+  const path = `households/${householdId}/categories`;
+  const existingNorms = new Set(existingCategories.map((c) => c.normalizedName));
+  const missing = ITEM_CATEGORIES.filter((name) => !existingNorms.has(normalizeCategoryName(name)));
+  if (missing.length === 0) return 0;
+
+  try {
+    const batch = writeBatch(db);
+    for (const name of missing) {
+      const categoryId = generateSafeId('ctg');
+      batch.set(doc(db, 'households', householdId, 'categories', categoryId), {
+        householdId,
+        name: name.slice(0, 60),
+        normalizedName: normalizeCategoryName(name),
+        description: '',
+        createdBy: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return missing.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function syncCategoriesFromCatalog(
+  householdId: string,
+  uid: string,
+  existingCategories: ProductCategory[] = [],
+  catalogItems: CatalogItem[] = [],
+): Promise<number> {
+  const path = `households/${householdId}/categories`;
+  const seen = new Set(existingCategories.map((c) => c.normalizedName));
+  const toAdd: string[] = [];
+
+  for (const item of catalogItems) {
+    const clean = (item.category || '').trim().slice(0, 60);
+    if (!clean) continue;
+    const norm = normalizeCategoryName(clean);
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    toAdd.push(clean);
+  }
+
+  if (toAdd.length === 0) return 0;
+
+  try {
+    const batch = writeBatch(db);
+    for (const name of toAdd.slice(0, 100)) {
+      const categoryId = generateSafeId('ctg');
+      batch.set(doc(db, 'households', householdId, 'categories', categoryId), {
+        householdId,
+        name,
+        normalizedName: normalizeCategoryName(name),
+        description: '',
+        createdBy: uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return toAdd.length;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }

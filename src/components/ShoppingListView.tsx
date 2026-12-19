@@ -15,12 +15,14 @@ import {
   ShoppingBasket,
   Sparkles,
   Store,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
   CatalogItem,
   ItemUnit,
+  ProductCategory,
   ShoppingItem,
   ShoppingList,
   Supermarket,
@@ -48,9 +50,11 @@ interface Props {
   onSelectList: (listId: string) => void;
   items: ShoppingItem[];
   catalogItems: CatalogItem[];
+  categoryOptions: string[];
   registeredSupermarkets: Supermarket[];
   loadingItems: boolean;
   knownProductSuggestions: string[];
+  onCreateCategory: (name: string) => Promise<ProductCategory>;
   onCreateList: (input: { title: string; supermarket: string; purchaseDate: string }) => Promise<void>;
   onUpdateListDetails: (listId: string, input: { title: string; supermarket: string; purchaseDate: string }) => Promise<void>;
   onFinalizeList: (listId: string) => Promise<void>;
@@ -58,6 +62,7 @@ interface Props {
   onAddItem: (input: {
     description: string;
     ean?: string;
+    category?: string;
     quantity: number;
     unit: ItemUnit;
     unitPrice: number;
@@ -68,6 +73,7 @@ interface Props {
     updates: {
       description: string;
       ean?: string;
+      category?: string;
       quantity: number;
       unit: ItemUnit;
       unitPrice: number;
@@ -86,9 +92,11 @@ export const ShoppingListView: React.FC<Props> = ({
   onSelectList,
   items,
   catalogItems,
+  categoryOptions,
   registeredSupermarkets,
   loadingItems,
   knownProductSuggestions,
+  onCreateCategory,
   onCreateList,
   onUpdateListDetails,
   onFinalizeList,
@@ -125,6 +133,10 @@ export const ShoppingListView: React.FC<Props> = ({
   // Manual item form state
   const [description, setDescription] = useState('');
   const [ean, setEan] = useState('');
+  const [itemCategory, setItemCategory] = useState('');
+  const [showAddNewCategory, setShowAddNewCategory] = useState(false);
+  const [newAddCategoryName, setNewAddCategoryName] = useState('');
+  const [creatingAddCategory, setCreatingAddCategory] = useState(false);
   const [quantity, setQuantity] = useState('1');
   const [unit, setUnit] = useState<ItemUnit>('un');
   const [unitPrice, setUnitPrice] = useState('');
@@ -137,6 +149,10 @@ export const ShoppingListView: React.FC<Props> = ({
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [editDesc, setEditDesc] = useState('');
   const [editEan, setEditEan] = useState('');
+  const [editCategory, setEditCategory] = useState('');
+  const [showEditNewCategory, setShowEditNewCategory] = useState(false);
+  const [newEditCategoryName, setNewEditCategoryName] = useState('');
+  const [creatingEditCategory, setCreatingEditCategory] = useState(false);
   const [editQty, setEditQty] = useState('1');
   const [editUnit, setEditUnit] = useState<ItemUnit>('un');
   const [editPrice, setEditPrice] = useState('0');
@@ -354,6 +370,7 @@ export const ShoppingListView: React.FC<Props> = ({
       await onAddItem({
         description: desc,
         ean: normalizeEan(ean),
+        category: itemCategory.trim() || undefined,
         quantity: roundQty(qtyNum),
         unit,
         unitPrice: roundMoney(priceNum),
@@ -361,6 +378,9 @@ export const ShoppingListView: React.FC<Props> = ({
       });
       setDescription('');
       setEan('');
+      setItemCategory('');
+      setShowAddNewCategory(false);
+      setNewAddCategoryName('');
       setQuantity('1');
       setUnitPrice('');
       setPhotoThumb('');
@@ -368,6 +388,40 @@ export const ShoppingListView: React.FC<Props> = ({
       setFormError(err instanceof Error ? err.message : 'Erro ao adicionar item.');
     } finally {
       setAddingItem(false);
+    }
+  };
+
+  const handleCreateCategoryForAdd = async () => {
+    const clean = newAddCategoryName.trim();
+    if (!clean) return;
+    setCreatingAddCategory(true);
+    setFormError(null);
+    try {
+      const created = await onCreateCategory(clean);
+      setItemCategory(created.name);
+      setNewAddCategoryName('');
+      setShowAddNewCategory(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Erro ao criar categoria.');
+    } finally {
+      setCreatingAddCategory(false);
+    }
+  };
+
+  const handleCreateCategoryForEdit = async () => {
+    const clean = newEditCategoryName.trim();
+    if (!clean) return;
+    setCreatingEditCategory(true);
+    setFormError(null);
+    try {
+      const created = await onCreateCategory(clean);
+      setEditCategory(created.name);
+      setNewEditCategoryName('');
+      setShowEditNewCategory(false);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Erro ao criar categoria.');
+    } finally {
+      setCreatingEditCategory(false);
     }
   };
 
@@ -395,10 +449,13 @@ export const ShoppingListView: React.FC<Props> = ({
     }
   };
 
-  const startEditItem = (item: ShoppingItem) => {
+  const startEditItem = (item: ShoppingItem, currentCategory = '') => {
     setEditingItemId(item.id);
     setEditDesc(item.description);
     setEditEan(item.ean || '');
+    setEditCategory(currentCategory);
+    setShowEditNewCategory(false);
+    setNewEditCategoryName('');
     setEditQty(String(item.quantity));
     setEditUnit(item.unit);
     setEditPrice(String(item.unitPrice));
@@ -415,6 +472,7 @@ export const ShoppingListView: React.FC<Props> = ({
       await onUpdateItem(item, {
         description: editDesc.trim(),
         ean: normalizeEan(editEan),
+        category: editCategory.trim(),
         quantity: roundQty(qtyNum),
         unit: editUnit,
         unitPrice: roundMoney(priceNum),
@@ -1233,8 +1291,8 @@ export const ShoppingListView: React.FC<Props> = ({
                     </div>
 
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-500">
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        <div className="relative w-52">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative w-48">
                           <Barcode className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                           <input
                             type="text"
@@ -1245,6 +1303,30 @@ export const ShoppingListView: React.FC<Props> = ({
                             placeholder="EAN / Cód. Barras (opcional)"
                             className="w-full min-h-[34px] rounded-lg border border-slate-200 bg-white pl-8 pr-2.5 text-xs font-mono tabular-nums text-slate-800 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
                           />
+                        </div>
+                        <div className="inline-flex items-center gap-1">
+                          <select
+                            value={itemCategory}
+                            onChange={(e) => setItemCategory(e.target.value)}
+                            aria-label="Categoria do item"
+                            className="min-h-[34px] rounded-lg border border-slate-200 bg-white px-2 text-xs text-slate-700 focus:border-emerald-500 focus:outline-none"
+                          >
+                            <option value="">Categoria (opcional)</option>
+                            {categoryOptions.map((cat) => (
+                              <option key={cat} value={cat}>
+                                {cat}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => setShowAddNewCategory((v) => !v)}
+                            title="Cadastrar nova categoria"
+                            className="min-h-[34px] inline-flex items-center gap-0.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap"
+                          >
+                            <Plus className="w-3 h-3" />
+                            Nova
+                          </button>
                         </div>
                         <div>
                           Subtotal:{' '}
@@ -1264,6 +1346,46 @@ export const ShoppingListView: React.FC<Props> = ({
                       </div>
                       {formError && <span className="text-red-600 font-medium">{formError}</span>}
                     </div>
+
+                    {showAddNewCategory && (
+                      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-2">
+                        <Tag className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                        <input
+                          type="text"
+                          maxLength={60}
+                          value={newAddCategoryName}
+                          onChange={(e) => setNewAddCategoryName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              void handleCreateCategoryForAdd();
+                            }
+                          }}
+                          placeholder="Nome da nova categoria..."
+                          className="flex-1 min-w-[160px] min-h-[34px] rounded-lg border border-emerald-200 bg-white px-2.5 text-xs text-slate-900 focus:border-emerald-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={creatingAddCategory}
+                          onClick={handleCreateCategoryForAdd}
+                          className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
+                        >
+                          {creatingAddCategory ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Plus className="w-3 h-3" />
+                          )}
+                          Criar categoria
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowAddNewCategory(false)}
+                          className="min-h-[34px] px-2 text-xs text-slate-500 hover:text-slate-800"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    )}
                   </form>
                 )}
               </div>
@@ -1423,7 +1545,7 @@ export const ShoppingListView: React.FC<Props> = ({
 
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
-                            <div className="relative w-48">
+                            <div className="relative w-44">
                               <Barcode className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                               <input
                                 type="text"
@@ -1434,6 +1556,34 @@ export const ShoppingListView: React.FC<Props> = ({
                                 placeholder="EAN / Barras"
                                 className="w-full min-h-[36px] rounded-lg border border-slate-200 bg-white pl-8 pr-2 text-xs font-mono tabular-nums text-slate-800"
                               />
+                            </div>
+                            <div className="inline-flex items-center gap-1">
+                              <select
+                                value={editCategory}
+                                onChange={(e) => setEditCategory(e.target.value)}
+                                aria-label="Categoria do item"
+                                className="min-h-[36px] rounded-lg border border-slate-200 bg-white px-2 text-xs text-slate-700"
+                              >
+                                <option value="">Sem categoria</option>
+                                {categoryOptions.map((cat) => (
+                                  <option key={cat} value={cat}>
+                                    {cat}
+                                  </option>
+                                ))}
+                                {editCategory &&
+                                  !categoryOptions.includes(editCategory) && (
+                                    <option value={editCategory}>{editCategory}</option>
+                                  )}
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => setShowEditNewCategory((v) => !v)}
+                                title="Cadastrar nova categoria"
+                                className="min-h-[36px] inline-flex items-center gap-0.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap"
+                              >
+                                <Plus className="w-3 h-3" />
+                                Nova
+                              </button>
                             </div>
                             <input
                               ref={editItemPhotoRef}
@@ -1490,6 +1640,46 @@ export const ShoppingListView: React.FC<Props> = ({
                             </button>
                           </div>
                         </div>
+
+                        {showEditNewCategory && (
+                          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-emerald-200 bg-white/90 px-3 py-2">
+                            <Tag className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                            <input
+                              type="text"
+                              maxLength={60}
+                              value={newEditCategoryName}
+                              onChange={(e) => setNewEditCategoryName(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleCreateCategoryForEdit();
+                                }
+                              }}
+                              placeholder="Nome da nova categoria..."
+                              className="flex-1 min-w-[160px] min-h-[34px] rounded-lg border border-emerald-200 bg-white px-2.5 text-xs text-slate-900 focus:border-emerald-500 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              disabled={creatingEditCategory}
+                              onClick={handleCreateCategoryForEdit}
+                              className="min-h-[34px] inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
+                            >
+                              {creatingEditCategory ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Plus className="w-3 h-3" />
+                              )}
+                              Criar categoria
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setShowEditNewCategory(false)}
+                              className="min-h-[34px] px-2 text-xs text-slate-500 hover:text-slate-800"
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        )}
                       </div>
                     );
                   }
@@ -1585,6 +1775,12 @@ export const ShoppingListView: React.FC<Props> = ({
                               </span>
                             </>
                           )}
+                          {matchedCatalog?.category && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-slate-600">{matchedCatalog.category}</span>
+                            </>
+                          )}
                           <span aria-hidden="true">·</span>
                           <span className="truncate max-w-[120px]">{item.addedByName}</span>
                         </div>
@@ -1600,8 +1796,8 @@ export const ShoppingListView: React.FC<Props> = ({
 
                         <button
                           type="button"
-                          onClick={() => startEditItem(item)}
-                          title="Editar item, unidade (kg/un), preço, EAN ou foto"
+                          onClick={() => startEditItem(item, matchedCatalog?.category || '')}
+                          title="Editar item, categoria, unidade (kg/un), preço, EAN ou foto"
                           aria-label="Editar item"
                           className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-100"
                         >

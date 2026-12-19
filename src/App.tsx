@@ -17,6 +17,7 @@ import {
   Package,
   ShoppingBasket,
   Store,
+  Tag,
   Users,
 } from 'lucide-react';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from './firebase';
@@ -30,20 +31,24 @@ import type {
   ListSource,
   ListStatus,
   ParsedSupermarketMeta,
+  ProductCategory,
   ShoppingItem,
   ShoppingList,
   Supermarket,
   UserProfile,
 } from './types';
+import { ITEM_CATEGORIES } from './types';
 import {
   addItemToActiveList,
   addManyItemsToActiveList,
   createCatalogItem,
+  createCategory,
   createFamilyInvite,
   createShoppingList,
   createShoppingListWithItems,
   createSupermarket,
   deleteCatalogItem,
+  deleteCategory,
   deleteItemFromList,
   deleteShoppingListAndItems,
   deleteSupermarket,
@@ -54,9 +59,12 @@ import {
   regenerateHouseholdVoiceKey,
   removeFamilyMember,
   renameHousehold,
+  seedDefaultCategories,
   switchActiveHousehold,
+  syncCategoriesFromCatalog,
   toggleItemChecked,
   updateCatalogItem,
+  updateCategory,
   updateItemInList,
   updateShoppingListDetails,
   updateSupermarket,
@@ -65,6 +73,7 @@ import {
 } from './services/groceryService';
 import { ShoppingListView } from './components/ShoppingListView';
 import { CatalogItemsView } from './components/CatalogItemsView';
+import { CategoriesView } from './components/CategoriesView';
 import { SupermarketsView } from './components/SupermarketsView';
 import { DashboardView } from './components/DashboardView';
 import { VoiceIntegrationView } from './components/VoiceIntegrationView';
@@ -74,7 +83,46 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { MarketBackdrop } from './components/MarketBackdrop';
 import { APP_VERSION, VersionNotesModal } from './components/VersionNotesModal';
-import { normalizeSupermarketName } from './utils/format';
+import { generateSafeId, normalizeCategoryName, normalizeSupermarketName } from './utils/format';
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    code === 'permission-denied' ||
+    msg.toLowerCase().includes('permission-denied') ||
+    msg.toLowerCase().includes('missing or insufficient permissions')
+  );
+}
+
+function getLocalCategoriesKey(householdId: string): string {
+  return `meu_app_mercado_categories_${householdId}`;
+}
+
+function readLocalCategories(householdId: string): ProductCategory[] {
+  try {
+    const raw = window.localStorage.getItem(getLocalCategoriesKey(householdId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as ProductCategory[])
+      .filter((c) => c && typeof c.id === 'string' && typeof c.name === 'string')
+      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalCategories(householdId: string, list: ProductCategory[]): void {
+  try {
+    window.localStorage.setItem(getLocalCategoriesKey(householdId), JSON.stringify(list));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function getInitialUrlParams(): { tab: AppTab; inviteCode: string } {
   if (typeof window === 'undefined') return { tab: 'lists', inviteCode: '' };
@@ -84,6 +132,7 @@ function getInitialUrlParams(): { tab: AppTab; inviteCode: string } {
   if (inviteCode) return { tab: 'family', inviteCode };
   if (
     tabParam === 'catalog' ||
+    tabParam === 'categories' ||
     tabParam === 'supermarkets' ||
     tabParam === 'dashboard' ||
     tabParam === 'voice' ||
@@ -166,10 +215,13 @@ export default function App() {
   const [lists, setLists] = useState<ShoppingList[]>([]);
   const [allItems, setAllItems] = useState<ShoppingItem[]>([]);
   const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
+  const [categories, setCategories] = useState<ProductCategory[]>([]);
+  const [categoriesPermissionBlocked, setCategoriesPermissionBlocked] = useState(false);
   const [supermarkets, setSupermarkets] = useState<Supermarket[]>([]);
   const [loadingData, setLoadingData] = useState(true);
 
   const [activeTab, setActiveTab] = useState<AppTab>(initialParams.tab);
+  const [catalogCategoryFilter, setCatalogCategoryFilter] = useState<string>('');
   const [pendingInviteCode, setPendingInviteCode] = useState<string>(initialParams.inviteCode);
   const [selectedListId, setSelectedListId] = useState<string | null>(null);
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -233,6 +285,8 @@ export default function App() {
         setLists([]);
         setAllItems([]);
         setCatalogItems([]);
+        setCategories([]);
+        setCategoriesPermissionBlocked(false);
         setSupermarkets([]);
         setLoadingData(false);
         return;
@@ -346,6 +400,26 @@ export default function App() {
       (err) => handleFirestoreError(err, OperationType.LIST, supermarketsPath),
     );
 
+    const categoriesPath = `households/${activeHouseholdId}/categories`;
+    const unsubCategories = onSnapshot(
+      query(collection(db, 'households', activeHouseholdId, 'categories'), limit(150)),
+      (snap) => {
+        setCategoriesPermissionBlocked(false);
+        const fetched = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<ProductCategory, 'id'>) }))
+          .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+        setCategories(fetched);
+      },
+      (err) => {
+        if (isPermissionDeniedError(err)) {
+          setCategoriesPermissionBlocked(true);
+          setCategories(readLocalCategories(activeHouseholdId));
+          return;
+        }
+        handleFirestoreError(err, OperationType.LIST, categoriesPath);
+      },
+    );
+
     return () => {
       unsubHousehold();
       unsubMembers();
@@ -353,6 +427,7 @@ export default function App() {
       unsubItems();
       unsubCatalog();
       unsubSupermarkets();
+      unsubCategories();
     };
   }, [authReady, uid, activeHouseholdId]);
 
@@ -392,6 +467,25 @@ export default function App() {
     });
     return Array.from(map.values()).slice(0, 100);
   }, [catalogItems, allItems]);
+
+  const categoryOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    const baseList =
+      categories.length > 0 ? categories.map((c) => c.name) : ITEM_CATEGORIES;
+    baseList.forEach((name) => {
+      const clean = name.trim();
+      if (!clean) return;
+      const norm = normalizeCategoryName(clean);
+      if (!map.has(norm)) map.set(norm, clean);
+    });
+    catalogItems.forEach((item) => {
+      const clean = (item.category || '').trim();
+      if (!clean) return;
+      const norm = normalizeCategoryName(clean);
+      if (!map.has(norm)) map.set(norm, clean);
+    });
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [categories, catalogItems]);
 
   const isOwner = Boolean(household && uid && household.ownerId === uid);
 
@@ -654,6 +748,7 @@ export default function App() {
   const navItems: Array<{ id: AppTab; label: string; shortLabel: string; icon: React.ReactNode }> = [
     { id: 'lists', label: 'Listas de Compras', shortLabel: 'Compras', icon: <ShoppingBasket className="w-5 h-5" /> },
     { id: 'catalog', label: 'Cadastro de Itens', shortLabel: 'Itens', icon: <Package className="w-5 h-5" /> },
+    { id: 'categories', label: 'Categorias', shortLabel: 'Categorias', icon: <Tag className="w-5 h-5" /> },
     { id: 'supermarkets', label: 'Supermercados', shortLabel: 'Mercados', icon: <Store className="w-5 h-5" /> },
     { id: 'dashboard', label: 'Dashboard', shortLabel: 'Dashboard', icon: <BarChart3 className="w-5 h-5" /> },
     { id: 'voice', label: 'Voz & Assistentes', shortLabel: 'Voz', icon: <Mic className="w-5 h-5" /> },
@@ -667,11 +762,321 @@ export default function App() {
     icon: React.ReactNode;
   }> = [
     { id: 'lists', matchTabs: ['lists'], shortLabel: 'Compras', icon: <ShoppingBasket className="w-5 h-5" /> },
-    { id: 'catalog', matchTabs: ['catalog', 'supermarkets'], shortLabel: 'Cadastros', icon: <Package className="w-5 h-5" /> },
+    { id: 'catalog', matchTabs: ['catalog', 'categories', 'supermarkets'], shortLabel: 'Cadastros', icon: <Package className="w-5 h-5" /> },
     { id: 'dashboard', matchTabs: ['dashboard'], shortLabel: 'Dashboard', icon: <BarChart3 className="w-5 h-5" /> },
     { id: 'voice', matchTabs: ['voice'], shortLabel: 'Voz', icon: <Mic className="w-5 h-5" /> },
     { id: 'family', matchTabs: ['family'], shortLabel: 'Família', icon: <Users className="w-5 h-5" /> },
   ];
+
+  const handleCreateCategory = async (
+    input: { name: string; description?: string },
+    options?: { returnExistingIfDuplicate?: boolean },
+  ): Promise<ProductCategory> => {
+    if (!activeHouseholdId || !uid) {
+      throw new Error('Espaço familiar indisponível.');
+    }
+    const saveLocal = () => {
+      const cleanName = input.name.trim().slice(0, 60);
+      if (!cleanName) throw new Error('Informe o nome da categoria.');
+      const norm = normalizeCategoryName(cleanName);
+      const existing = categories.find((c) => c.normalizedName === norm);
+      if (existing) {
+        if (options?.returnExistingIfDuplicate) return existing;
+        throw new Error(`A categoria "${existing.name}" já está cadastrada.`);
+      }
+      const next: ProductCategory = {
+        id: generateSafeId('ctg'),
+        householdId: activeHouseholdId,
+        name: cleanName,
+        normalizedName: norm,
+        description: (input.description || '').trim().slice(0, 160),
+        createdBy: uid,
+      };
+      const updated = [...categories, next].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+      setCategories(updated);
+      writeLocalCategories(activeHouseholdId, updated);
+      return next;
+    };
+
+    if (categoriesPermissionBlocked) {
+      const created = saveLocal();
+      showToast(`Categoria "${created.name}" cadastrada.`);
+      return created;
+    }
+
+    try {
+      const created = await createCategory(activeHouseholdId, uid, input, categories, options);
+      showToast(`Categoria "${created.name}" cadastrada.`);
+      return created;
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        setCategoriesPermissionBlocked(true);
+        const created = saveLocal();
+        showToast(`Categoria "${created.name}" salva neste aparelho.`);
+        return created;
+      }
+      throw err;
+    }
+  };
+
+  const handleUpdateCategory = async (
+    category: ProductCategory,
+    updates: { name: string; description: string },
+  ): Promise<number> => {
+    if (!activeHouseholdId) return 0;
+
+    const saveLocal = async () => {
+      const cleanName = updates.name.trim().slice(0, 60);
+      if (!cleanName) throw new Error('Informe o nome da categoria.');
+      const norm = normalizeCategoryName(cleanName);
+      const dup = categories.find((c) => c.id !== category.id && c.normalizedName === norm);
+      if (dup) throw new Error(`Já existe outra categoria chamada "${dup.name}".`);
+
+      const updatedList = categories
+        .map((c) =>
+          c.id === category.id
+            ? { ...c, name: cleanName, normalizedName: norm, description: updates.description.trim().slice(0, 160) }
+            : c,
+        )
+        .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+      setCategories(updatedList);
+      writeLocalCategories(activeHouseholdId, updatedList);
+
+      let syncedItems = 0;
+      if (cleanName !== category.name) {
+        const affected = catalogItems.filter(
+          (item) => item.category && normalizeCategoryName(item.category) === category.normalizedName,
+        );
+        for (const item of affected) {
+          await updateCatalogItem(activeHouseholdId, item, {
+            description: item.description,
+            ean: item.ean,
+            brand: item.brand,
+            category: cleanName,
+            defaultUnit: item.defaultUnit,
+            lastUnitPrice: item.lastUnitPrice,
+            photoThumb: item.photoThumb,
+          });
+          syncedItems += 1;
+        }
+      }
+      return syncedItems;
+    };
+
+    if (categoriesPermissionBlocked) {
+      const synced = await saveLocal();
+      showToast(
+        synced > 0
+          ? `Categoria atualizada e aplicada em ${synced} item(ns).`
+          : 'Categoria atualizada.',
+      );
+      return synced;
+    }
+
+    try {
+      const synced = await updateCategory(
+        activeHouseholdId,
+        category,
+        updates,
+        categories,
+        catalogItems,
+      );
+      showToast(
+        synced > 0
+          ? `Categoria atualizada e aplicada em ${synced} item(ns).`
+          : 'Categoria atualizada.',
+      );
+      return synced;
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        setCategoriesPermissionBlocked(true);
+        const synced = await saveLocal();
+        showToast(
+          synced > 0
+            ? `Categoria atualizada e aplicada em ${synced} item(ns).`
+            : 'Categoria atualizada.',
+        );
+        return synced;
+      }
+      throw err;
+    }
+  };
+
+  const handleDeleteCategory = async (category: ProductCategory): Promise<number> => {
+    if (!activeHouseholdId) return 0;
+
+    const deleteLocal = async () => {
+      const next = categories.filter((c) => c.id !== category.id);
+      setCategories(next);
+      writeLocalCategories(activeHouseholdId, next);
+      let cleared = 0;
+      const affected = catalogItems.filter(
+        (item) => item.category && normalizeCategoryName(item.category) === category.normalizedName,
+      );
+      for (const item of affected) {
+        await updateCatalogItem(activeHouseholdId, item, {
+          description: item.description,
+          ean: item.ean,
+          brand: item.brand,
+          category: '',
+          defaultUnit: item.defaultUnit,
+          lastUnitPrice: item.lastUnitPrice,
+          photoThumb: item.photoThumb,
+        });
+        cleared += 1;
+      }
+      return cleared;
+    };
+
+    if (categoriesPermissionBlocked) {
+      const cleared = await deleteLocal();
+      showToast(
+        cleared > 0
+          ? `Categoria removida e desvinculada de ${cleared} item(ns).`
+          : 'Categoria removida.',
+      );
+      return cleared;
+    }
+
+    try {
+      const cleared = await deleteCategory(activeHouseholdId, category, catalogItems);
+      showToast(
+        cleared > 0
+          ? `Categoria removida e desvinculada de ${cleared} item(ns).`
+          : 'Categoria removida.',
+      );
+      return cleared;
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        setCategoriesPermissionBlocked(true);
+        const cleared = await deleteLocal();
+        showToast(
+          cleared > 0
+            ? `Categoria removida e desvinculada de ${cleared} item(ns).`
+            : 'Categoria removida.',
+        );
+        return cleared;
+      }
+      throw err;
+    }
+  };
+
+  const handleSeedDefaultCategories = async (): Promise<number> => {
+    if (!activeHouseholdId || !uid) return 0;
+    const seedLocal = () => {
+      const seen = new Set(categories.map((c) => c.normalizedName));
+      const added: ProductCategory[] = [];
+      for (const name of ITEM_CATEGORIES) {
+        const norm = normalizeCategoryName(name);
+        if (seen.has(norm)) continue;
+        seen.add(norm);
+        added.push({
+          id: generateSafeId('ctg'),
+          householdId: activeHouseholdId,
+          name,
+          normalizedName: norm,
+          description: '',
+          createdBy: uid,
+        });
+      }
+      if (added.length > 0) {
+        const next = [...categories, ...added].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+        setCategories(next);
+        writeLocalCategories(activeHouseholdId, next);
+      }
+      return added.length;
+    };
+
+    if (categoriesPermissionBlocked) {
+      const added = seedLocal();
+      showToast(
+        added > 0
+          ? `${added} categorias padrão carregadas.`
+          : 'Todas as categorias padrão já estão cadastradas.',
+      );
+      return added;
+    }
+
+    try {
+      const added = await seedDefaultCategories(activeHouseholdId, uid, categories);
+      showToast(
+        added > 0
+          ? `${added} categorias padrão carregadas.`
+          : 'Todas as categorias padrão já estão cadastradas.',
+      );
+      return added;
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        setCategoriesPermissionBlocked(true);
+        const added = seedLocal();
+        showToast(`${added} categorias padrão carregadas neste aparelho.`);
+        return added;
+      }
+      throw err;
+    }
+  };
+
+  const handleSyncCategoriesFromCatalog = async (): Promise<number> => {
+    if (!activeHouseholdId || !uid) return 0;
+    const syncLocal = () => {
+      const seen = new Set(categories.map((c) => c.normalizedName));
+      const added: ProductCategory[] = [];
+      for (const item of catalogItems) {
+        const clean = (item.category || '').trim().slice(0, 60);
+        if (!clean) continue;
+        const norm = normalizeCategoryName(clean);
+        if (seen.has(norm)) continue;
+        seen.add(norm);
+        added.push({
+          id: generateSafeId('ctg'),
+          householdId: activeHouseholdId,
+          name: clean,
+          normalizedName: norm,
+          description: '',
+          createdBy: uid,
+        });
+      }
+      if (added.length > 0) {
+        const next = [...categories, ...added].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+        setCategories(next);
+        writeLocalCategories(activeHouseholdId, next);
+      }
+      return added.length;
+    };
+
+    if (categoriesPermissionBlocked) {
+      const added = syncLocal();
+      showToast(
+        added > 0
+          ? `${added} categoria(s) importada(s) dos itens.`
+          : 'Todas as categorias dos itens já estão cadastradas.',
+      );
+      return added;
+    }
+
+    try {
+      const added = await syncCategoriesFromCatalog(
+        activeHouseholdId,
+        uid,
+        categories,
+        catalogItems,
+      );
+      showToast(
+        added > 0
+          ? `${added} categoria(s) importada(s) dos itens.`
+          : 'Todas as categorias dos itens já estão cadastradas.',
+      );
+      return added;
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        setCategoriesPermissionBlocked(true);
+        const added = syncLocal();
+        showToast(`${added} categoria(s) importada(s) dos itens.`);
+        return added;
+      }
+      throw err;
+    }
+  };
 
   const handleSaveReceipt = async (payload: {
     title: string;
@@ -859,9 +1264,13 @@ export default function App() {
               onSelectList={setSelectedListId}
               items={selectedListItems}
               catalogItems={catalogItems}
+              categoryOptions={categoryOptions}
               registeredSupermarkets={supermarkets}
               loadingItems={loadingData}
               knownProductSuggestions={knownProductSuggestions}
+              onCreateCategory={(name) =>
+                handleCreateCategory({ name }, { returnExistingIfDuplicate: true })
+              }
               onCreateList={async (input) => {
                 if (!activeHouseholdId || !uid) return;
                 const id = await createShoppingList(activeHouseholdId, uid, input);
@@ -929,10 +1338,16 @@ export default function App() {
             <CatalogItemsView
               catalogItems={catalogItems}
               allListItems={allItems}
+              categoryOptions={categoryOptions}
+              initialCategoryFilter={catalogCategoryFilter}
+              onClearCategoryFilter={() => setCatalogCategoryFilter('')}
               loading={loadingData}
               hasActiveList={Boolean(activeEditableList)}
               activeListTitle={activeEditableList?.title}
               onSwitchTab={(tab) => setActiveTab(tab)}
+              onCreateCategory={(name) =>
+                handleCreateCategory({ name }, { returnExistingIfDuplicate: true })
+              }
               onCreateItem={async (input) => {
                 if (!activeHouseholdId || !uid) return;
                 await createCatalogItem(activeHouseholdId, uid, input);
@@ -1005,6 +1420,25 @@ export default function App() {
                 );
                 showToast(`"${catItem.description}" incluído em "${activeEditableList.title}".`);
               }}
+            />
+          )}
+
+          {activeTab === 'categories' && (
+            <CategoriesView
+              categories={categories}
+              catalogItems={catalogItems}
+              loading={loadingData}
+              firestorePermissionBlocked={categoriesPermissionBlocked}
+              onSwitchTab={(tab) => setActiveTab(tab)}
+              onOpenCatalogWithCategory={(catName) => {
+                setCatalogCategoryFilter(catName);
+                setActiveTab('catalog');
+              }}
+              onCreateCategory={(input) => handleCreateCategory(input)}
+              onUpdateCategory={handleUpdateCategory}
+              onDeleteCategory={handleDeleteCategory}
+              onSeedDefaults={handleSeedDefaultCategories}
+              onSyncFromCatalog={handleSyncCategoriesFromCatalog}
             />
           )}
 

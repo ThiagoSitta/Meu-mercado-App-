@@ -7,6 +7,7 @@ export type MemberRole = 'owner' | 'member';
 export type AppTab =
   | 'lists'
   | 'catalog'
+  | 'categories'
   | 'supermarkets'
   | 'dashboard'
   | 'voice'
@@ -76,6 +77,17 @@ export interface CatalogItem {
   defaultUnit: ItemUnit;
   lastUnitPrice: number;
   photoThumb: string;
+  createdBy: string;
+  createdAt?: Timestamp;
+  updatedAt?: Timestamp;
+}
+
+export interface ProductCategory {
+  id: string;
+  householdId: string;
+  name: string;
+  normalizedName: string;
+  description: string;
   createdBy: string;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
