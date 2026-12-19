@@ -1,0 +1,212 @@
+/**
+ * Phase 0 Security Test Specification for CestaClara Firestore Rules.
+ * Verifies that all "Dirty Dozen" adversarial payloads are rejected by firestore.rules.
+ * Run against Firebase Emulator Suite when testing locally.
+ */
+
+export interface DirtyDozenCase {
+  id: number;
+  name: string;
+  operation: 'get' | 'list' | 'create' | 'update' | 'delete';
+  path: string;
+  actorUid: string;
+  emailVerified: boolean;
+  payload?: Record<string, unknown>;
+  expected: 'PERMISSION_DENIED';
+}
+
+export const DIRTY_DOZEN_PAYLOADS: DirtyDozenCase[] = [
+  {
+    id: 1,
+    name: 'Identity Spoofing on Profile',
+    operation: 'create',
+    path: '/users/userB',
+    actorUid: 'userA',
+    emailVerified: true,
+    payload: {
+      uid: 'userA',
+      displayName: 'Spoofer',
+      email: 'a@example.com',
+      photoURL: '',
+      activeHouseholdId: 'h1',
+      householdIds: ['h1'],
+      createdAt: 'REQUEST_TIME',
+      updatedAt: 'REQUEST_TIME',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 2,
+    name: 'PII Cross-Read on Users Collection',
+    operation: 'get',
+    path: '/users/userB',
+    actorUid: 'userA',
+    emailVerified: true,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 3,
+    name: 'Self-Assigned Owner Escalation',
+    operation: 'create',
+    path: '/households/h1/members/userB',
+    actorUid: 'userB',
+    emailVerified: true,
+    payload: {
+      uid: 'userB',
+      displayName: 'Intruder',
+      role: 'owner',
+      inviteCodeUsed: 'VALID123',
+      joinedAt: 'REQUEST_TIME',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 4,
+    name: 'Unauthorized Family Join With Fake Invite',
+    operation: 'create',
+    path: '/households/h1/members/userB',
+    actorUid: 'userB',
+    emailVerified: true,
+    payload: {
+      uid: 'userB',
+      displayName: 'Intruder',
+      role: 'member',
+      inviteCodeUsed: 'FAKE1234',
+      joinedAt: 'REQUEST_TIME',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 5,
+    name: 'Invite Scraping via List Query',
+    operation: 'list',
+    path: '/invites',
+    actorUid: 'userB',
+    emailVerified: true,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 6,
+    name: 'Shadow Field Injection on ShoppingList',
+    operation: 'create',
+    path: '/households/h1/lists/list1',
+    actorUid: 'userA',
+    emailVerified: true,
+    payload: {
+      householdId: 'h1',
+      title: 'Compra',
+      supermarket: 'Mercado X',
+      purchaseDate: '2026-12-19',
+      status: 'active',
+      source: 'manual',
+      itemCount: 0,
+      totalQuantity: 0,
+      totalAmount: 0,
+      createdBy: 'userA',
+      createdAt: 'REQUEST_TIME',
+      updatedAt: 'REQUEST_TIME',
+      isAdminApproved: true,
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 7,
+    name: 'Value Poisoning on Item Unit Price',
+    operation: 'update',
+    path: '/households/h1/items/item1',
+    actorUid: 'userA',
+    emailVerified: true,
+    payload: {
+      unitPrice: -50,
+      updatedAt: 'REQUEST_TIME',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 8,
+    name: 'ID Poisoning with Invalid Path Characters',
+    operation: 'create',
+    path: '/households/h1/lists/bad..id$chars',
+    actorUid: 'userA',
+    emailVerified: true,
+    payload: {
+      householdId: 'h1',
+      title: 'Bad ID',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 9,
+    name: 'Oversized Photo Payload (>25KB)',
+    operation: 'update',
+    path: '/households/h1/items/item1',
+    actorUid: 'userA',
+    emailVerified: true,
+    payload: {
+      photoThumb: 'data:image/jpeg;base64,' + 'A'.repeat(30000),
+      updatedAt: 'REQUEST_TIME',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 10,
+    name: 'Client-Forged Timestamp on Create',
+    operation: 'create',
+    path: '/households/h1/lists/list2',
+    actorUid: 'userA',
+    emailVerified: true,
+    payload: {
+      householdId: 'h1',
+      title: 'Backdated',
+      supermarket: 'Mercado X',
+      purchaseDate: '2026-12-19',
+      status: 'active',
+      source: 'manual',
+      itemCount: 0,
+      totalQuantity: 0,
+      totalAmount: 0,
+      createdBy: 'userA',
+      createdAt: '2020-01-01T00:00:00Z',
+      updatedAt: '2020-01-01T00:00:00Z',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 11,
+    name: 'Terminal State Bypass on Completed List',
+    operation: 'update',
+    path: '/households/h1/lists/completedList1',
+    actorUid: 'userA',
+    emailVerified: true,
+    payload: {
+      totalAmount: 9999,
+      updatedAt: 'REQUEST_TIME',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 12,
+    name: 'Orphaned Item Write Without Parent List',
+    operation: 'create',
+    path: '/households/h1/items/orphan1',
+    actorUid: 'userA',
+    emailVerified: true,
+    payload: {
+      householdId: 'h1',
+      listId: 'ghost_list_999',
+      description: 'Leite',
+      normalizedKey: 'leite',
+      quantity: 1,
+      unit: 'L',
+      unitPrice: 5.5,
+      totalPrice: 5.5,
+      checked: false,
+      photoThumb: '',
+      addedBy: 'userA',
+      addedByName: 'User A',
+      createdAt: 'REQUEST_TIME',
+      updatedAt: 'REQUEST_TIME',
+    },
+    expected: 'PERMISSION_DENIED',
+  },
+];

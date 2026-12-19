@@ -1,0 +1,514 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: default-deny all unspecified paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardened Global Primitives
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isHouseholdMember(householdId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/households/$(householdId)/members/$(request.auth.uid));
+    }
+
+    function isHouseholdOwner(householdId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/households/$(householdId)) &&
+        get(/databases/$(database)/documents/households/$(householdId)).data.ownerId == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints (Anti-Update-Gap Helpers)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'email', 'photoURL',
+          'activeHouseholdId', 'householdIds', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'photoURL',
+          'activeHouseholdId', 'householdIds', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == request.auth.uid && isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.photoURL is string && data.photoURL.size() <= 512 &&
+        data.activeHouseholdId is string && isValidId(data.activeHouseholdId) &&
+        data.householdIds is list && data.householdIds.size() >= 1 && data.householdIds.size() <= 10 &&
+        data.householdIds[0] is string && data.householdIds[0].size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidHousehold(data) {
+      return data.keys().hasAll(['name', 'ownerId', 'voiceWebhookKey', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['name', 'ownerId', 'voiceWebhookKey', 'createdAt', 'updatedAt']) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.voiceWebhookKey is string && data.voiceWebhookKey.size() >= 12 && data.voiceWebhookKey.size() <= 64 &&
+        data.voiceWebhookKey.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'role', 'inviteCodeUsed', 'joinedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'role', 'inviteCodeUsed', 'joinedAt']) &&
+        data.uid is string && isValidId(data.uid) &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        data.role is string && data.role in ['owner', 'member'] &&
+        data.inviteCodeUsed is string && data.inviteCodeUsed.size() <= 24 &&
+        data.inviteCodeUsed.matches('^[A-Z0-9_\\-]*$') &&
+        data.joinedAt is timestamp;
+    }
+
+    function isValidInvite(data) {
+      return data.keys().hasAll(['code', 'householdId', 'householdName', 'createdBy', 'active', 'createdAt']) &&
+        data.keys().hasOnly(['code', 'householdId', 'householdName', 'createdBy', 'active', 'createdAt']) &&
+        data.code is string && data.code.size() >= 6 && data.code.size() <= 12 &&
+        data.code.matches('^[A-Z0-9]+$') &&
+        data.householdId is string && isValidId(data.householdId) &&
+        data.householdName is string && data.householdName.size() >= 1 && data.householdName.size() <= 80 &&
+        data.createdBy is string && isValidId(data.createdBy) &&
+        data.active is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidShoppingList(data) {
+      return data.keys().hasAll([
+          'householdId', 'title', 'supermarket', 'purchaseDate', 'status', 'source',
+          'itemCount', 'totalQuantity', 'totalAmount', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'householdId', 'title', 'supermarket', 'purchaseDate', 'status', 'source',
+          'itemCount', 'totalQuantity', 'totalAmount', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.householdId is string && isValidId(data.householdId) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 100 &&
+        data.supermarket is string && data.supermarket.size() >= 1 && data.supermarket.size() <= 80 &&
+        data.purchaseDate is string && data.purchaseDate.size() == 10 &&
+        data.purchaseDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') &&
+        data.status is string && data.status in ['active', 'completed'] &&
+        data.source is string && data.source in ['manual', 'xml', 'pdf', 'voice'] &&
+        data.itemCount is number && data.itemCount >= 0 && data.itemCount <= 1000 &&
+        data.totalQuantity is number && data.totalQuantity >= 0 && data.totalQuantity <= 100000 &&
+        data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 10000000 &&
+        data.createdBy is string && isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidShoppingItem(data) {
+      return data.keys().hasAll([
+          'householdId', 'listId', 'description', 'normalizedKey', 'quantity', 'unit',
+          'unitPrice', 'totalPrice', 'checked', 'photoThumb', 'addedBy', 'addedByName',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'householdId', 'listId', 'description', 'normalizedKey', 'ean', 'quantity', 'unit',
+          'unitPrice', 'totalPrice', 'checked', 'photoThumb', 'addedBy', 'addedByName',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.householdId is string && isValidId(data.householdId) &&
+        data.listId is string && isValidId(data.listId) &&
+        data.description is string && data.description.size() >= 1 && data.description.size() <= 120 &&
+        data.normalizedKey is string && data.normalizedKey.size() >= 1 && data.normalizedKey.size() <= 120 &&
+        (!('ean' in data) || (data.ean is string && data.ean.size() <= 32 && data.ean.matches('^[A-Z0-9]*$'))) &&
+        data.quantity is number && data.quantity > 0 && data.quantity <= 10000 &&
+        data.unit is string && data.unit in ['un', 'kg', 'g', 'L', 'ml', 'pct', 'cx'] &&
+        data.unitPrice is number && data.unitPrice >= 0 && data.unitPrice <= 1000000 &&
+        data.totalPrice is number && data.totalPrice >= 0 && data.totalPrice <= 10000000 &&
+        data.checked is bool &&
+        data.photoThumb is string && data.photoThumb.size() <= 25000 &&
+        data.addedBy is string && isValidId(data.addedBy) &&
+        data.addedByName is string && data.addedByName.size() >= 1 && data.addedByName.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCatalogItem(data) {
+      return data.keys().hasAll([
+          'householdId', 'description', 'normalizedKey', 'ean', 'brand', 'category',
+          'defaultUnit', 'lastUnitPrice', 'photoThumb', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'householdId', 'description', 'normalizedKey', 'ean', 'brand', 'category',
+          'defaultUnit', 'lastUnitPrice', 'photoThumb', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.householdId is string && isValidId(data.householdId) &&
+        data.description is string && data.description.size() >= 1 && data.description.size() <= 120 &&
+        data.normalizedKey is string && data.normalizedKey.size() >= 1 && data.normalizedKey.size() <= 120 &&
+        data.ean is string && data.ean.size() <= 32 && data.ean.matches('^[A-Z0-9]*$') &&
+        data.brand is string && data.brand.size() <= 80 &&
+        data.category is string && data.category.size() <= 60 &&
+        data.defaultUnit is string && data.defaultUnit in ['un', 'kg', 'g', 'L', 'ml', 'pct', 'cx'] &&
+        data.lastUnitPrice is number && data.lastUnitPrice >= 0 && data.lastUnitPrice <= 1000000 &&
+        data.photoThumb is string && data.photoThumb.size() <= 25000 &&
+        data.createdBy is string && isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSupermarket(data) {
+      return data.keys().hasAll([
+          'householdId', 'name', 'normalizedName', 'legalName', 'cnpj',
+          'address', 'city', 'notes', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'householdId', 'name', 'normalizedName', 'legalName', 'cnpj',
+          'address', 'city', 'notes', 'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.householdId is string && isValidId(data.householdId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.normalizedName is string && data.normalizedName.size() >= 1 && data.normalizedName.size() <= 80 &&
+        data.legalName is string && data.legalName.size() <= 120 &&
+        data.cnpj is string && data.cnpj.size() <= 24 && data.cnpj.matches('^[0-9./\\-]*$') &&
+        data.address is string && data.address.size() <= 180 &&
+        data.city is string && data.city.size() <= 80 &&
+        data.notes is string && data.notes.size() <= 200 &&
+        data.createdBy is string && isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /users/{userId} (PII strictly isolated to owner)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['activeHouseholdId', 'householdIds', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
+        );
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /invites/{inviteCode} (Get by exact secret code only; zero listing)
+    // -------------------------------------------------------------------------
+    match /invites/{inviteCode} {
+      allow get: if isSignedIn() && isValidId(inviteCode);
+      allow list: if false;
+
+      allow create: if isVerified() &&
+        isValidId(inviteCode) &&
+        isValidInvite(incoming()) &&
+        incoming().code == inviteCode &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isHouseholdOwner(incoming().householdId);
+
+      allow update: if isVerified() &&
+        isValidId(inviteCode) &&
+        isValidInvite(incoming()) &&
+        incoming().code == existing().code &&
+        incoming().householdId == existing().householdId &&
+        incoming().householdName == existing().householdName &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['active']) &&
+        isHouseholdOwner(existing().householdId);
+
+      allow delete: if isVerified() &&
+        isValidId(inviteCode) &&
+        isHouseholdOwner(existing().householdId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /households/{householdId}
+    // -------------------------------------------------------------------------
+    match /households/{householdId} {
+      allow get: if isSignedIn() && isValidId(householdId) && isHouseholdMember(householdId);
+      allow list: if false;
+
+      allow create: if isVerified() &&
+        isValidId(householdId) &&
+        isValidHousehold(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/households/$(householdId)/members/$(request.auth.uid));
+
+      allow update: if isVerified() &&
+        isValidId(householdId) &&
+        isValidHousehold(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        existing().ownerId == request.auth.uid &&
+        (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['voiceWebhookKey', 'updatedAt'])
+        );
+
+      allow delete: if false;
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /households/{householdId}/members/{memberId}
+      // -----------------------------------------------------------------------
+      match /members/{memberId} {
+        allow get: if isSignedIn() && isValidId(householdId) && isValidId(memberId) && isHouseholdMember(householdId);
+        allow list: if isSignedIn() && isHouseholdMember(householdId);
+
+        allow create: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(memberId) &&
+          isValidMember(incoming()) &&
+          memberId == request.auth.uid &&
+          incoming().uid == request.auth.uid &&
+          incoming().joinedAt == request.time &&
+          (
+            // Owner bootstrapping household atomically
+            (
+              incoming().role == 'owner' &&
+              getAfter(/databases/$(database)/documents/households/$(householdId)).data.ownerId == request.auth.uid
+            ) ||
+            // Family member joining with valid active invite code
+            (
+              incoming().role == 'member' &&
+              incoming().inviteCodeUsed.size() >= 6 &&
+              incoming().inviteCodeUsed.size() <= 12 &&
+              exists(/databases/$(database)/documents/invites/$(incoming().inviteCodeUsed)) &&
+              get(/databases/$(database)/documents/invites/$(incoming().inviteCodeUsed)).data.householdId == householdId &&
+              get(/databases/$(database)/documents/invites/$(incoming().inviteCodeUsed)).data.active == true
+            )
+          );
+
+        allow update: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(memberId) &&
+          isValidMember(incoming()) &&
+          memberId == request.auth.uid &&
+          incoming().uid == existing().uid &&
+          incoming().role == existing().role &&
+          incoming().inviteCodeUsed == existing().inviteCodeUsed &&
+          incoming().joinedAt == existing().joinedAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName']) &&
+          isHouseholdMember(householdId);
+
+        allow delete: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(memberId) &&
+          existing().role == 'member' &&
+          (
+            memberId == request.auth.uid ||
+            isHouseholdOwner(householdId)
+          );
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /households/{householdId}/lists/{listId}
+      // -----------------------------------------------------------------------
+      match /lists/{listId} {
+        allow get: if isSignedIn() && isValidId(householdId) && isValidId(listId) && isHouseholdMember(householdId);
+        allow list: if isSignedIn() && isHouseholdMember(householdId);
+
+        allow create: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(listId) &&
+          isValidShoppingList(incoming()) &&
+          incoming().householdId == householdId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isHouseholdMember(householdId);
+
+        allow update: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(listId) &&
+          isValidShoppingList(incoming()) &&
+          existing().status == 'active' &&
+          incoming().householdId == existing().householdId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().source == existing().source &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isHouseholdMember(householdId) &&
+          (
+            // Action: Update list details
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'supermarket', 'purchaseDate', 'updatedAt']) ||
+            // Action: Sync computed totals when items change
+            incoming().diff(existing()).affectedKeys().hasOnly(['itemCount', 'totalQuantity', 'totalAmount', 'updatedAt']) ||
+            // Action: Finalize purchase (terminal state lock)
+            (
+              incoming().status == 'completed' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'itemCount', 'totalQuantity', 'totalAmount', 'updatedAt'])
+            )
+          );
+
+        allow delete: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(listId) &&
+          isHouseholdMember(householdId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /households/{householdId}/items/{itemId}
+      // -----------------------------------------------------------------------
+      match /items/{itemId} {
+        allow get: if isSignedIn() && isValidId(householdId) && isValidId(itemId) && isHouseholdMember(householdId);
+        allow list: if isSignedIn() && isHouseholdMember(householdId);
+
+        allow create: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(itemId) &&
+          isValidShoppingItem(incoming()) &&
+          incoming().householdId == householdId &&
+          incoming().addedBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isHouseholdMember(householdId) &&
+          existsAfter(/databases/$(database)/documents/households/$(householdId)/lists/$(incoming().listId));
+
+        allow update: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(itemId) &&
+          isValidShoppingItem(incoming()) &&
+          incoming().householdId == existing().householdId &&
+          incoming().listId == existing().listId &&
+          incoming().addedBy == existing().addedBy &&
+          incoming().addedByName == existing().addedByName &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isHouseholdMember(householdId) &&
+          (
+            // Action: Toggle cart check
+            incoming().diff(existing()).affectedKeys().hasOnly(['checked', 'updatedAt']) ||
+            // Action: Edit item quantity, price, description, EAN, or photo thumbnail
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'description', 'normalizedKey', 'ean', 'quantity', 'unit', 'unitPrice', 'totalPrice', 'photoThumb', 'updatedAt'
+            ]) ||
+            // Action: Sync EAN and photo thumbnail from catalog item update
+            incoming().diff(existing()).affectedKeys().hasOnly(['ean', 'photoThumb', 'updatedAt'])
+          );
+
+        allow delete: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(itemId) &&
+          isHouseholdMember(householdId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /households/{householdId}/catalogItems/{catalogId}
+      // -----------------------------------------------------------------------
+      match /catalogItems/{catalogId} {
+        allow get: if isSignedIn() && isValidId(householdId) && isValidId(catalogId) && isHouseholdMember(householdId);
+        allow list: if isSignedIn() && isHouseholdMember(householdId);
+
+        allow create: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(catalogId) &&
+          isValidCatalogItem(incoming()) &&
+          incoming().householdId == householdId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isHouseholdMember(householdId);
+
+        allow update: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(catalogId) &&
+          isValidCatalogItem(incoming()) &&
+          incoming().householdId == existing().householdId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isHouseholdMember(householdId) &&
+          (
+            // Action: Edit full catalog item details
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'description', 'normalizedKey', 'ean', 'brand', 'category',
+              'defaultUnit', 'lastUnitPrice', 'photoThumb', 'updatedAt'
+            ]) ||
+            // Action: Auto-sync latest price, EAN, or photo from receipt / list entry
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastUnitPrice', 'ean', 'photoThumb', 'defaultUnit', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(catalogId) &&
+          isHouseholdMember(householdId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /households/{householdId}/supermarkets/{supermarketId}
+      // -----------------------------------------------------------------------
+      match /supermarkets/{supermarketId} {
+        allow get: if isSignedIn() && isValidId(householdId) && isValidId(supermarketId) && isHouseholdMember(householdId);
+        allow list: if isSignedIn() && isHouseholdMember(householdId);
+
+        allow create: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(supermarketId) &&
+          isValidSupermarket(incoming()) &&
+          incoming().householdId == householdId &&
+          incoming().createdBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isHouseholdMember(householdId);
+
+        allow update: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(supermarketId) &&
+          isValidSupermarket(incoming()) &&
+          incoming().householdId == existing().householdId &&
+          incoming().createdBy == existing().createdBy &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          isHouseholdMember(householdId) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'normalizedName', 'legalName', 'cnpj', 'address', 'city', 'notes', 'updatedAt'
+          ]);
+
+        allow delete: if isVerified() &&
+          isValidId(householdId) &&
+          isValidId(supermarketId) &&
+          isHouseholdMember(householdId);
+      }
+    }
+  }
+}

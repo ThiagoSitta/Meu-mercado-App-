@@ -1,0 +1,531 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile containing PII and active household reference.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Display name shown inside family households."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "Private user email address."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Optional avatar URL."
+        },
+        "activeHouseholdId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Currently selected family household ID."
+        },
+        "householdIds": {
+          "type": "array",
+          "description": "Bounded list (max 10) of household IDs the user belongs to."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of profile creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["uid", "displayName", "email", "activeHouseholdId", "householdIds", "createdAt", "updatedAt"]
+    },
+    "Household": {
+      "title": "Household",
+      "description": "Shared family workspace containing grocery lists and item price history.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Household name, e.g., Casa da Família."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the primary household owner."
+        },
+        "voiceWebhookKey": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Shared secret token for Google Home / Alexa webhook pairing."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["name", "ownerId", "voiceWebhookKey", "createdAt", "updatedAt"]
+    },
+    "HouseholdMember": {
+      "title": "HouseholdMember",
+      "description": "Membership record granting real-time read/write access to a household.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Member UID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Member public display name (no PII)."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "member"],
+          "description": "Role within the household."
+        },
+        "inviteCodeUsed": {
+          "type": "string",
+          "maxLength": 24,
+          "pattern": "^[A-Z0-9_\\-]*$",
+          "description": "Invite code redeemed when joining as member."
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when member joined."
+        }
+      },
+      "required": ["uid", "displayName", "role", "joinedAt"]
+    },
+    "HouseholdInvite": {
+      "title": "HouseholdInvite",
+      "description": "Short-lived or revocable invite code allowing a family member to join a household.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 12,
+          "pattern": "^[A-Z0-9]+$",
+          "description": "Uppercase alphanumeric invite code."
+        },
+        "householdId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Target household ID."
+        },
+        "householdName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Display name of the invited household."
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner UID who generated this invite."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the invite can currently be redeemed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        }
+      },
+      "required": ["code", "householdId", "householdName", "createdBy", "active", "createdAt"]
+    },
+    "ShoppingList": {
+      "title": "ShoppingList",
+      "description": "A grocery shopping trip associated with a specific supermarket and date.",
+      "type": "object",
+      "properties": {
+        "householdId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent household ID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "List title, e.g., Compra do Mês."
+        },
+        "supermarket": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Supermarket name."
+        },
+        "purchaseDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "ISO date YYYY-MM-DD of the grocery purchase."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "completed"],
+          "description": "Current shopping list status."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["manual", "xml", "pdf", "voice"],
+          "description": "Origin of the shopping list."
+        },
+        "itemCount": {
+          "type": "number",
+          "description": "Total distinct item lines."
+        },
+        "totalQuantity": {
+          "type": "number",
+          "description": "Sum of quantities across all items."
+        },
+        "totalAmount": {
+          "type": "number",
+          "description": "Calculated total spend in BRL."
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the family member who created the list."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "householdId",
+        "title",
+        "supermarket",
+        "purchaseDate",
+        "status",
+        "source",
+        "itemCount",
+        "totalQuantity",
+        "totalAmount",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ShoppingItem": {
+      "title": "ShoppingItem",
+      "description": "An individual grocery item with unit price, quantity, automatic subtotal, and optional photo thumbnail.",
+      "type": "object",
+      "properties": {
+        "householdId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent household ID."
+        },
+        "listId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent shopping list ID."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Item name/description."
+        },
+        "normalizedKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Normalized lowercase key used to match identical items across purchases."
+        },
+        "ean": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9]*$",
+          "description": "Optional EAN / manufacturer barcode for exact product identification across receipts."
+        },
+        "quantity": {
+          "type": "number",
+          "description": "Item quantity (> 0)."
+        },
+        "unit": {
+          "type": "string",
+          "enum": ["un", "kg", "g", "L", "ml", "pct", "cx"],
+          "description": "Unit of measurement."
+        },
+        "unitPrice": {
+          "type": "number",
+          "description": "Unit price in BRL (>= 0)."
+        },
+        "totalPrice": {
+          "type": "number",
+          "description": "Auto-calculated quantity * unitPrice."
+        },
+        "checked": {
+          "type": "boolean",
+          "description": "Whether the item has been placed in the shopping cart."
+        },
+        "photoThumb": {
+          "type": "string",
+          "maxLength": 25000,
+          "description": "Optional compressed JPEG data URL thumbnail (< 25KB) or empty string."
+        },
+        "addedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of family member who added the item."
+        },
+        "addedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Display name of member who added the item."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "householdId",
+        "listId",
+        "description",
+        "normalizedKey",
+        "quantity",
+        "unit",
+        "unitPrice",
+        "totalPrice",
+        "checked",
+        "photoThumb",
+        "addedBy",
+        "addedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CatalogItem": {
+      "title": "CatalogItem",
+      "description": "Registered product master record with EAN/barcode, thumbnail, brand, category, and last recorded price.",
+      "type": "object",
+      "properties": {
+        "householdId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "normalizedKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "ean": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9]*$"
+        },
+        "brand": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "defaultUnit": {
+          "type": "string",
+          "enum": ["un", "kg", "g", "L", "ml", "pct", "cx"]
+        },
+        "lastUnitPrice": {
+          "type": "number"
+        },
+        "photoThumb": {
+          "type": "string",
+          "maxLength": 25000
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "householdId",
+        "description",
+        "normalizedKey",
+        "ean",
+        "brand",
+        "category",
+        "defaultUnit",
+        "lastUnitPrice",
+        "photoThumb",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Supermarket": {
+      "title": "Supermarket",
+      "description": "Registered supermarket record populated automatically from receipts or edited manually.",
+      "type": "object",
+      "properties": {
+        "householdId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "normalizedName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "legalName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "cnpj": {
+          "type": "string",
+          "maxLength": 24,
+          "pattern": "^[0-9./\\-]*$"
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "city": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "householdId",
+        "name",
+        "normalizedName",
+        "legalName",
+        "cnpj",
+        "address",
+        "city",
+        "notes",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles with PII isolation."
+    },
+    "/households/{householdId}": {
+      "schema": { "$ref": "#/entities/Household" },
+      "description": "Family grocery workspaces."
+    },
+    "/households/{householdId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/HouseholdMember" },
+      "description": "Household membership records controlling Master Gate access."
+    },
+    "/households/{householdId}/lists/{listId}": {
+      "schema": { "$ref": "#/entities/ShoppingList" },
+      "description": "Shopping trips by supermarket and date."
+    },
+    "/households/{householdId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/ShoppingItem" },
+      "description": "Line items belonging to shopping lists within the household."
+    },
+    "/households/{householdId}/catalogItems/{catalogId}": {
+      "schema": { "$ref": "#/entities/CatalogItem" },
+      "description": "Household product catalog with EAN/barcode, thumbnail, and default pricing."
+    },
+    "/households/{householdId}/supermarkets/{supermarketId}": {
+      "schema": { "$ref": "#/entities/Supermarket" },
+      "description": "Household supermarket directory auto-filled from receipts and editable by members."
+    },
+    "/invites/{inviteCode}": {
+      "schema": { "$ref": "#/entities/HouseholdInvite" },
+      "description": "Secret invite codes to join a household."
+    }
+  }
+}

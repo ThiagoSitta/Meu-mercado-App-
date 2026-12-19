@@ -1,0 +1,1203 @@
+import type { User } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+import type {
+  CatalogItem,
+  DraftReceiptItem,
+  HouseholdInvite,
+  ItemUnit,
+  ListSource,
+  ListStatus,
+  ParsedSupermarketMeta,
+  ShoppingItem,
+  ShoppingList,
+  Supermarket,
+  UserProfile,
+} from '../types';
+import {
+  cnpjDigits,
+  generateInviteCode,
+  generateSafeId,
+  generateVoiceToken,
+  normalizeEan,
+  normalizeProductKey,
+  normalizeSupermarketName,
+  normalizeUnit,
+  roundMoney,
+  roundQty,
+  sanitizeCnpj,
+} from '../utils/format';
+
+function computeTotals(items: Array<{ quantity: number; unitPrice: number }>) {
+  const itemCount = items.length;
+  const totalQuantity = roundQty(items.reduce((acc, i) => acc + i.quantity, 0));
+  const totalAmount = roundMoney(items.reduce((acc, i) => acc + roundMoney(i.quantity * i.unitPrice), 0));
+  return { itemCount, totalQuantity: itemCount === 0 ? 0 : totalQuantity, totalAmount };
+}
+
+export async function ensureUserAndHousehold(user: User): Promise<UserProfile> {
+  const userPath = `users/${user.uid}`;
+  const userRef = doc(db, 'users', user.uid);
+
+  await user.getIdToken();
+
+  let snap;
+  try {
+    snap = await getDoc(userRef);
+  } catch (firstErr) {
+    const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+    if (msg.toLowerCase().includes('permission')) {
+      try {
+        await user.getIdToken(true);
+        snap = await getDoc(userRef);
+      } catch (retryErr) {
+        handleFirestoreError(retryErr, OperationType.GET, userPath);
+      }
+    } else {
+      handleFirestoreError(firstErr, OperationType.GET, userPath);
+    }
+  }
+
+  if (snap.exists()) {
+    return snap.data() as UserProfile;
+  }
+
+  try {
+    const displayName = (
+      (user.displayName || '').trim() ||
+      (user.email?.split('@')[0] || '').trim() ||
+      'Usuário'
+    ).slice(0, 80);
+    const firstName = displayName.split(' ')[0] || 'Família';
+    const householdId = generateSafeId('fam');
+    const voiceWebhookKey = generateVoiceToken();
+
+    const batch = writeBatch(db);
+    const householdRef = doc(db, 'households', householdId);
+    const memberRef = doc(db, 'households', householdId, 'members', user.uid);
+
+    batch.set(householdRef, {
+      name: `Lista de ${firstName}`.slice(0, 80),
+      ownerId: user.uid,
+      voiceWebhookKey,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    batch.set(memberRef, {
+      uid: user.uid,
+      displayName,
+      role: 'owner',
+      inviteCodeUsed: '',
+      joinedAt: serverTimestamp(),
+    });
+
+    const email = ((user.email || '').trim() || 'conta@meuappmercado.app').slice(0, 160);
+    const profilePayload = {
+      uid: user.uid,
+      displayName,
+      email: email.length >= 3 ? email : 'conta@meuappmercado.app',
+      photoURL: (user.photoURL || '').slice(0, 512),
+      activeHouseholdId: householdId,
+      householdIds: [householdId],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    batch.set(userRef, profilePayload);
+
+    await batch.commit();
+
+    return {
+      uid: user.uid,
+      displayName,
+      email: profilePayload.email,
+      photoURL: profilePayload.photoURL,
+      activeHouseholdId: householdId,
+      householdIds: [householdId],
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, userPath);
+  }
+}
+
+export async function switchActiveHousehold(
+  uid: string,
+  householdIds: string[],
+  targetHouseholdId: string,
+): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      activeHouseholdId: targetHouseholdId,
+      householdIds: householdIds.slice(0, 10),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function renameHousehold(householdId: string, name: string): Promise<void> {
+  const path = `households/${householdId}`;
+  const cleanName = name.trim().slice(0, 80);
+  if (!cleanName) return;
+  try {
+    await updateDoc(doc(db, 'households', householdId), {
+      name: cleanName,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function regenerateHouseholdVoiceKey(householdId: string): Promise<string> {
+  const path = `households/${householdId}`;
+  const newKey = generateVoiceToken();
+  try {
+    await updateDoc(doc(db, 'households', householdId), {
+      voiceWebhookKey: newKey,
+      updatedAt: serverTimestamp(),
+    });
+    return newKey;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function createFamilyInvite(
+  householdId: string,
+  householdName: string,
+  ownerUid: string,
+): Promise<HouseholdInvite> {
+  const code = generateInviteCode();
+  const path = `invites/${code}`;
+  try {
+    const inviteRef = doc(db, 'invites', code);
+    await setDoc(inviteRef, {
+      code,
+      householdId,
+      householdName: householdName.trim().slice(0, 80),
+      createdBy: ownerUid,
+      active: true,
+      createdAt: serverTimestamp(),
+    });
+    return {
+      code,
+      householdId,
+      householdName: householdName.trim().slice(0, 80),
+      createdBy: ownerUid,
+      active: true,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function joinFamilyByInviteCode(
+  user: User,
+  profile: UserProfile,
+  rawCode: string,
+): Promise<{ householdId: string; householdName: string }> {
+  const code = rawCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (code.length < 6 || code.length > 12) {
+    throw new Error('Código de convite inválido. Digite as 8 letras/números fornecidos pelo familiar.');
+  }
+
+  const invitePath = `invites/${code}`;
+  let inviteData: HouseholdInvite | null = null;
+  try {
+    const inviteSnap = await getDoc(doc(db, 'invites', code));
+    if (!inviteSnap.exists()) {
+      throw new Error('Código de convite não encontrado. Verifique com quem compartilhou.');
+    }
+    inviteData = inviteSnap.data() as HouseholdInvite;
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('Código de convite')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.GET, invitePath);
+  }
+
+  if (!inviteData || !inviteData.active) {
+    throw new Error('Este código de convite não está mais ativo.');
+  }
+
+  const targetHouseholdId = inviteData.householdId;
+  const memberPath = `households/${targetHouseholdId}/members/${user.uid}`;
+  const displayName = (profile.displayName || user.displayName || 'Familiar').trim().slice(0, 80);
+
+  try {
+    const updatedIds = Array.from(new Set([...profile.householdIds, targetHouseholdId])).slice(0, 10);
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'households', targetHouseholdId, 'members', user.uid), {
+      uid: user.uid,
+      displayName,
+      role: 'member',
+      inviteCodeUsed: code,
+      joinedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'users', user.uid), {
+      activeHouseholdId: targetHouseholdId,
+      householdIds: updatedIds,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return {
+      householdId: targetHouseholdId,
+      householdName: inviteData.householdName,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, memberPath);
+  }
+}
+
+export async function removeFamilyMember(householdId: string, memberUid: string): Promise<void> {
+  const path = `households/${householdId}/members/${memberUid}`;
+  try {
+    await deleteDoc(doc(db, 'households', householdId, 'members', memberUid));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function createShoppingList(
+  householdId: string,
+  uid: string,
+  input: {
+    title: string;
+    supermarket: string;
+    purchaseDate: string;
+    source?: ListSource;
+    status?: ListStatus;
+  },
+): Promise<string> {
+  const listId = generateSafeId('lst');
+  const path = `households/${householdId}/lists/${listId}`;
+  try {
+    await setDoc(doc(db, 'households', householdId, 'lists', listId), {
+      householdId,
+      title: input.title.trim().slice(0, 100) || 'Lista de Mercado',
+      supermarket: input.supermarket.trim().slice(0, 80) || 'Supermercado',
+      purchaseDate: input.purchaseDate,
+      status: input.status ?? 'active',
+      source: input.source ?? 'manual',
+      itemCount: 0,
+      totalQuantity: 0,
+      totalAmount: 0,
+      createdBy: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return listId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function createShoppingListWithItems(
+  householdId: string,
+  uid: string,
+  userName: string,
+  listInput: {
+    title: string;
+    supermarket: string;
+    purchaseDate: string;
+    source: ListSource;
+    status: ListStatus;
+  },
+  draftItems: DraftReceiptItem[],
+  existingCatalog: CatalogItem[] = [],
+): Promise<string> {
+  const listId = generateSafeId('lst');
+  const path = `households/${householdId}/lists/${listId}`;
+  const cleanUserName = userName.trim().slice(0, 80) || 'Usuário';
+
+  const catalogByEan = new Map<string, CatalogItem>();
+  const catalogByName = new Map<string, CatalogItem>();
+  existingCatalog.forEach((c) => {
+    if (c.ean) catalogByEan.set(c.ean, c);
+    catalogByName.set(c.normalizedKey, c);
+  });
+
+  const normalizedItems = draftItems
+    .map((d) => {
+      const description = d.description.trim().slice(0, 120);
+      const normalizedKey = normalizeProductKey(description);
+      const ean = normalizeEan(d.ean);
+      const matchedCatalog =
+        (ean ? catalogByEan.get(ean) : undefined) ?? catalogByName.get(normalizedKey);
+      const finalEan = ean || matchedCatalog?.ean || '';
+      const finalPhoto = (d.photoThumb || matchedCatalog?.photoThumb || '').slice(0, 25000);
+      const quantity = roundQty(d.quantity);
+      const unitPrice = roundMoney(d.unitPrice);
+      const totalPrice = roundMoney(quantity * unitPrice);
+      return {
+        description,
+        normalizedKey,
+        ean: finalEan,
+        quantity,
+        unit: normalizeUnit(d.unit),
+        unitPrice,
+        totalPrice,
+        photoThumb: finalPhoto,
+      };
+    })
+    .filter((i) => i.description.length > 0);
+
+  const totals = computeTotals(normalizedItems);
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'households', householdId, 'lists', listId), {
+      householdId,
+      title: listInput.title.trim().slice(0, 100) || `Compra — ${listInput.supermarket}`,
+      supermarket: listInput.supermarket.trim().slice(0, 80) || 'Supermercado',
+      purchaseDate: listInput.purchaseDate,
+      status: listInput.status,
+      source: listInput.source,
+      itemCount: totals.itemCount,
+      totalQuantity: totals.totalQuantity,
+      totalAmount: totals.totalAmount,
+      createdBy: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const firstChunk = normalizedItems.slice(0, 400);
+    for (const item of firstChunk) {
+      const itemId = generateSafeId('itm');
+      batch.set(doc(db, 'households', householdId, 'items', itemId), {
+        householdId,
+        listId,
+        description: item.description,
+        normalizedKey: item.normalizedKey,
+        ean: item.ean,
+        quantity: item.quantity,
+        unit: item.unit,
+        unitPrice: item.unitPrice,
+        totalPrice: item.totalPrice,
+        checked: listInput.status === 'completed',
+        photoThumb: item.photoThumb,
+        addedBy: uid,
+        addedByName: cleanUserName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    return listId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function updateShoppingListDetails(
+  householdId: string,
+  listId: string,
+  updates: { title: string; supermarket: string; purchaseDate: string },
+): Promise<void> {
+  const path = `households/${householdId}/lists/${listId}`;
+  try {
+    await updateDoc(doc(db, 'households', householdId, 'lists', listId), {
+      title: updates.title.trim().slice(0, 100),
+      supermarket: updates.supermarket.trim().slice(0, 80),
+      purchaseDate: updates.purchaseDate,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function finalizeShoppingList(
+  householdId: string,
+  listId: string,
+  currentItems: ShoppingItem[],
+): Promise<void> {
+  const path = `households/${householdId}/lists/${listId}`;
+  const totals = computeTotals(currentItems);
+  try {
+    await updateDoc(doc(db, 'households', householdId, 'lists', listId), {
+      status: 'completed',
+      itemCount: totals.itemCount,
+      totalQuantity: totals.totalQuantity,
+      totalAmount: totals.totalAmount,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteShoppingListAndItems(
+  householdId: string,
+  listId: string,
+): Promise<void> {
+  const path = `households/${householdId}/lists/${listId}`;
+  try {
+    const q = query(
+      collection(db, 'households', householdId, 'items'),
+      where('listId', '==', listId),
+      limit(450),
+    );
+    const snap = await getDocs(q);
+    const batch = writeBatch(db);
+    snap.docs.forEach((d) => batch.delete(d.ref));
+    batch.delete(doc(db, 'households', householdId, 'lists', listId));
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function addItemToActiveList(
+  householdId: string,
+  list: ShoppingList,
+  uid: string,
+  userName: string,
+  itemInput: {
+    description: string;
+    ean?: string;
+    quantity: number;
+    unit: ItemUnit;
+    unitPrice: number;
+    photoThumb?: string;
+  },
+  existingItems: ShoppingItem[],
+): Promise<string> {
+  const itemId = generateSafeId('itm');
+  const path = `households/${householdId}/items/${itemId}`;
+  const description = itemInput.description.trim().slice(0, 120);
+  const ean = normalizeEan(itemInput.ean);
+  const quantity = roundQty(itemInput.quantity);
+  const unitPrice = roundMoney(itemInput.unitPrice);
+  const totalPrice = roundMoney(quantity * unitPrice);
+  const nextList = [...existingItems, { quantity, unitPrice }];
+  const totals = computeTotals(nextList);
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'households', householdId, 'items', itemId), {
+      householdId,
+      listId: list.id,
+      description,
+      normalizedKey: normalizeProductKey(description),
+      ean,
+      quantity,
+      unit: normalizeUnit(itemInput.unit),
+      unitPrice,
+      totalPrice,
+      checked: false,
+      photoThumb: (itemInput.photoThumb || '').slice(0, 25000),
+      addedBy: uid,
+      addedByName: (userName || 'Usuário').trim().slice(0, 80),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    if (list.status === 'active') {
+      batch.update(doc(db, 'households', householdId, 'lists', list.id), {
+        itemCount: totals.itemCount,
+        totalQuantity: totals.totalQuantity,
+        totalAmount: totals.totalAmount,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    return itemId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function addManyItemsToActiveList(
+  householdId: string,
+  list: ShoppingList,
+  uid: string,
+  userName: string,
+  newItems: Array<{
+    description: string;
+    ean?: string;
+    quantity: number;
+    unit: ItemUnit;
+    unitPrice: number;
+    photoThumb?: string;
+  }>,
+  existingItems: ShoppingItem[],
+): Promise<number> {
+  const path = `households/${householdId}/items`;
+  const clean = newItems
+    .map((i) => ({
+      description: i.description.trim().slice(0, 120),
+      ean: normalizeEan(i.ean),
+      quantity: roundQty(i.quantity),
+      unit: normalizeUnit(i.unit),
+      unitPrice: roundMoney(i.unitPrice),
+      photoThumb: (i.photoThumb || '').slice(0, 25000),
+    }))
+    .filter((i) => i.description.length > 0);
+
+  if (clean.length === 0) return 0;
+
+  const totals = computeTotals([...existingItems, ...clean]);
+
+  try {
+    const batch = writeBatch(db);
+    for (const item of clean.slice(0, 300)) {
+      const itemId = generateSafeId('itm');
+      batch.set(doc(db, 'households', householdId, 'items', itemId), {
+        householdId,
+        listId: list.id,
+        description: item.description,
+        normalizedKey: normalizeProductKey(item.description),
+        ean: item.ean,
+        quantity: item.quantity,
+        unit: item.unit,
+        unitPrice: item.unitPrice,
+        totalPrice: roundMoney(item.quantity * item.unitPrice),
+        checked: false,
+        photoThumb: item.photoThumb,
+        addedBy: uid,
+        addedByName: (userName || 'Usuário').trim().slice(0, 80),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    if (list.status === 'active') {
+      batch.update(doc(db, 'households', householdId, 'lists', list.id), {
+        itemCount: totals.itemCount,
+        totalQuantity: totals.totalQuantity,
+        totalAmount: totals.totalAmount,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    return clean.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function updateItemInList(
+  householdId: string,
+  list: ShoppingList,
+  item: ShoppingItem,
+  updates: {
+    description: string;
+    ean?: string;
+    quantity: number;
+    unit: ItemUnit;
+    unitPrice: number;
+    photoThumb: string;
+  },
+  allItems: ShoppingItem[],
+): Promise<void> {
+  const path = `households/${householdId}/items/${item.id}`;
+  const description = updates.description.trim().slice(0, 120);
+  const ean = normalizeEan(updates.ean !== undefined ? updates.ean : item.ean);
+  const quantity = roundQty(updates.quantity);
+  const unitPrice = roundMoney(updates.unitPrice);
+  const totalPrice = roundMoney(quantity * unitPrice);
+
+  const nextItems = allItems.map((i) =>
+    i.id === item.id ? { quantity, unitPrice } : { quantity: i.quantity, unitPrice: i.unitPrice },
+  );
+  const totals = computeTotals(nextItems);
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'households', householdId, 'items', item.id), {
+      description,
+      normalizedKey: normalizeProductKey(description),
+      ean,
+      quantity,
+      unit: normalizeUnit(updates.unit),
+      unitPrice,
+      totalPrice,
+      photoThumb: (updates.photoThumb || '').slice(0, 25000),
+      updatedAt: serverTimestamp(),
+    });
+
+    if (list.status === 'active') {
+      batch.update(doc(db, 'households', householdId, 'lists', list.id), {
+        itemCount: totals.itemCount,
+        totalQuantity: totals.totalQuantity,
+        totalAmount: totals.totalAmount,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleItemChecked(
+  householdId: string,
+  itemId: string,
+  checked: boolean,
+): Promise<void> {
+  const path = `households/${householdId}/items/${itemId}`;
+  try {
+    await updateDoc(doc(db, 'households', householdId, 'items', itemId), {
+      checked,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteItemFromList(
+  householdId: string,
+  list: ShoppingList,
+  itemId: string,
+  allItems: ShoppingItem[],
+): Promise<void> {
+  const path = `households/${householdId}/items/${itemId}`;
+  const remaining = allItems.filter((i) => i.id !== itemId);
+  const totals = computeTotals(remaining);
+
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'households', householdId, 'items', itemId));
+    if (list.status === 'active') {
+      batch.update(doc(db, 'households', householdId, 'lists', list.id), {
+        itemCount: totals.itemCount,
+        totalQuantity: totals.totalQuantity,
+        totalAmount: totals.totalAmount,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Catalog Items (Cadastro de Itens)
+// -----------------------------------------------------------------------------
+
+export async function createCatalogItem(
+  householdId: string,
+  uid: string,
+  input: {
+    description: string;
+    ean?: string;
+    brand?: string;
+    category?: string;
+    defaultUnit: ItemUnit;
+    lastUnitPrice: number;
+    photoThumb?: string;
+  },
+): Promise<string> {
+  const catalogId = generateSafeId('cat');
+  const path = `households/${householdId}/catalogItems/${catalogId}`;
+  const description = input.description.trim().slice(0, 120);
+  if (!description) throw new Error('Informe a descrição do item.');
+
+  try {
+    await setDoc(doc(db, 'households', householdId, 'catalogItems', catalogId), {
+      householdId,
+      description,
+      normalizedKey: normalizeProductKey(description),
+      ean: normalizeEan(input.ean),
+      brand: (input.brand || '').trim().slice(0, 80),
+      category: (input.category || '').trim().slice(0, 60),
+      defaultUnit: normalizeUnit(input.defaultUnit),
+      lastUnitPrice: roundMoney(input.lastUnitPrice),
+      photoThumb: (input.photoThumb || '').slice(0, 25000),
+      createdBy: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return catalogId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateCatalogItem(
+  householdId: string,
+  catalogItem: CatalogItem,
+  updates: {
+    description: string;
+    ean: string;
+    brand: string;
+    category: string;
+    defaultUnit: ItemUnit;
+    lastUnitPrice: number;
+    photoThumb: string;
+  },
+  allListItems: ShoppingItem[] = [],
+): Promise<number> {
+  const path = `households/${householdId}/catalogItems/${catalogItem.id}`;
+  const description = updates.description.trim().slice(0, 120);
+  if (!description) throw new Error('Informe a descrição do item.');
+  const normalizedKey = normalizeProductKey(description);
+  const ean = normalizeEan(updates.ean);
+  const photoThumb = (updates.photoThumb || '').slice(0, 25000);
+
+  // Propagate updated EAN and photoThumb to matching items already in shopping lists
+  const matchingItems = allListItems
+    .filter((it) => {
+      const sameOldEan = Boolean(catalogItem.ean && it.ean && it.ean === catalogItem.ean);
+      const sameNewEan = Boolean(ean && it.ean && it.ean === ean);
+      const sameOldKey = it.normalizedKey === catalogItem.normalizedKey;
+      const sameNewKey = it.normalizedKey === normalizedKey;
+      const matches = sameOldEan || sameNewEan || sameOldKey || sameNewKey;
+      if (!matches) return false;
+      const currentEan = it.ean || '';
+      const currentPhoto = it.photoThumb || '';
+      return currentEan !== ean || (photoThumb !== '' && currentPhoto !== photoThumb);
+    })
+    .slice(0, 200);
+
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'households', householdId, 'catalogItems', catalogItem.id), {
+      description,
+      normalizedKey,
+      ean,
+      brand: updates.brand.trim().slice(0, 80),
+      category: updates.category.trim().slice(0, 60),
+      defaultUnit: normalizeUnit(updates.defaultUnit),
+      lastUnitPrice: roundMoney(updates.lastUnitPrice),
+      photoThumb,
+      updatedAt: serverTimestamp(),
+    });
+
+    for (const item of matchingItems) {
+      batch.update(doc(db, 'households', householdId, 'items', item.id), {
+        ean,
+        photoThumb: photoThumb || item.photoThumb || '',
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    return matchingItems.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteCatalogItem(householdId: string, catalogId: string): Promise<void> {
+  const path = `households/${householdId}/catalogItems/${catalogId}`;
+  try {
+    await deleteDoc(doc(db, 'households', householdId, 'catalogItems', catalogId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function upsertCatalogItemsFromEntries(
+  householdId: string,
+  uid: string,
+  existingCatalog: CatalogItem[],
+  entries: Array<{
+    description: string;
+    ean?: string;
+    unit: ItemUnit;
+    unitPrice: number;
+    photoThumb?: string;
+  }>,
+): Promise<{ created: number; updated: number }> {
+  const path = `households/${householdId}/catalogItems`;
+  const byEan = new Map<string, CatalogItem>();
+  const byKey = new Map<string, CatalogItem>();
+  existingCatalog.forEach((c) => {
+    if (c.ean) byEan.set(c.ean, c);
+    byKey.set(c.normalizedKey, c);
+  });
+
+  // Deduplicate incoming entries within the same batch
+  const deduped = new Map<
+    string,
+    { description: string; normalizedKey: string; ean: string; unit: ItemUnit; unitPrice: number; photoThumb: string }
+  >();
+
+  for (const raw of entries) {
+    const description = raw.description.trim().slice(0, 120);
+    if (!description) continue;
+    const normalizedKey = normalizeProductKey(description);
+    const ean = normalizeEan(raw.ean);
+    const key = ean.length >= 4 ? `ean:${ean}` : `name:${normalizedKey}`;
+    const prev = deduped.get(key);
+    deduped.set(key, {
+      description: prev?.description || description,
+      normalizedKey,
+      ean: ean || prev?.ean || '',
+      unit: normalizeUnit(raw.unit),
+      unitPrice: roundMoney(raw.unitPrice) > 0 ? roundMoney(raw.unitPrice) : (prev?.unitPrice ?? 0),
+      photoThumb: (raw.photoThumb || prev?.photoThumb || '').slice(0, 25000),
+    });
+  }
+
+  let created = 0;
+  let updated = 0;
+  const ops: Array<() => void> = [];
+  const batch = writeBatch(db);
+
+  for (const entry of deduped.values()) {
+    if (ops.length >= 300) break;
+    const existing =
+      (entry.ean ? byEan.get(entry.ean) : undefined) ?? byKey.get(entry.normalizedKey);
+
+    if (existing) {
+      const nextPrice = entry.unitPrice > 0 ? entry.unitPrice : existing.lastUnitPrice;
+      const nextEan = existing.ean || entry.ean;
+      const nextPhoto = existing.photoThumb || entry.photoThumb;
+      const changed =
+        nextPrice !== existing.lastUnitPrice ||
+        nextEan !== existing.ean ||
+        nextPhoto !== existing.photoThumb;
+      if (changed) {
+        ops.push(() => {
+          batch.update(doc(db, 'households', householdId, 'catalogItems', existing.id), {
+            lastUnitPrice: nextPrice,
+            ean: nextEan,
+            photoThumb: nextPhoto,
+            defaultUnit: existing.defaultUnit,
+            updatedAt: serverTimestamp(),
+          });
+        });
+        updated += 1;
+      }
+    } else {
+      const catalogId = generateSafeId('cat');
+      ops.push(() => {
+        batch.set(doc(db, 'households', householdId, 'catalogItems', catalogId), {
+          householdId,
+          description: entry.description,
+          normalizedKey: entry.normalizedKey,
+          ean: entry.ean,
+          brand: '',
+          category: '',
+          defaultUnit: entry.unit,
+          lastUnitPrice: entry.unitPrice,
+          photoThumb: entry.photoThumb,
+          createdBy: uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      });
+      created += 1;
+    }
+  }
+
+  if (ops.length === 0) return { created: 0, updated: 0 };
+
+  try {
+    ops.forEach((fn) => fn());
+    await batch.commit();
+    return { created, updated };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Supermarkets (Cadastro de Supermercados)
+// -----------------------------------------------------------------------------
+
+export async function createSupermarket(
+  householdId: string,
+  uid: string,
+  input: {
+    name: string;
+    legalName?: string;
+    cnpj?: string;
+    address?: string;
+    city?: string;
+    notes?: string;
+  },
+): Promise<string> {
+  const supermarketId = generateSafeId('mkt');
+  const path = `households/${householdId}/supermarkets/${supermarketId}`;
+  const name = input.name.trim().slice(0, 80);
+  if (!name) throw new Error('Informe o nome do supermercado.');
+
+  try {
+    await setDoc(doc(db, 'households', householdId, 'supermarkets', supermarketId), {
+      householdId,
+      name,
+      normalizedName: normalizeSupermarketName(name),
+      legalName: (input.legalName || '').trim().slice(0, 120),
+      cnpj: sanitizeCnpj(input.cnpj),
+      address: (input.address || '').trim().slice(0, 180),
+      city: (input.city || '').trim().slice(0, 80),
+      notes: (input.notes || '').trim().slice(0, 200),
+      createdBy: uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return supermarketId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateSupermarket(
+  householdId: string,
+  supermarketId: string,
+  updates: {
+    name: string;
+    legalName: string;
+    cnpj: string;
+    address: string;
+    city: string;
+    notes: string;
+  },
+): Promise<void> {
+  const path = `households/${householdId}/supermarkets/${supermarketId}`;
+  const name = updates.name.trim().slice(0, 80);
+  if (!name) throw new Error('Informe o nome do supermercado.');
+
+  try {
+    await updateDoc(doc(db, 'households', householdId, 'supermarkets', supermarketId), {
+      name,
+      normalizedName: normalizeSupermarketName(name),
+      legalName: updates.legalName.trim().slice(0, 120),
+      cnpj: sanitizeCnpj(updates.cnpj),
+      address: updates.address.trim().slice(0, 180),
+      city: updates.city.trim().slice(0, 80),
+      notes: updates.notes.trim().slice(0, 200),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteSupermarket(householdId: string, supermarketId: string): Promise<void> {
+  const path = `households/${householdId}/supermarkets/${supermarketId}`;
+  try {
+    await deleteDoc(doc(db, 'households', householdId, 'supermarkets', supermarketId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function upsertSupermarketFromReceipt(
+  householdId: string,
+  uid: string,
+  existingSupermarkets: Supermarket[],
+  meta: ParsedSupermarketMeta,
+): Promise<string | null> {
+  const name = meta.name.trim().slice(0, 80);
+  if (!name) return null;
+
+  const normalizedName = normalizeSupermarketName(name);
+  const incomingCnpj = sanitizeCnpj(meta.cnpj);
+  const incomingCnpjNum = cnpjDigits(incomingCnpj);
+  const incomingLegal = (meta.legalName || '').trim().slice(0, 120);
+  const incomingAddress = (meta.address || '').trim().slice(0, 180);
+  const incomingCity = (meta.city || '').trim().slice(0, 80);
+
+  const match = existingSupermarkets.find((s) => {
+    if (incomingCnpjNum.length === 14 && cnpjDigits(s.cnpj) === incomingCnpjNum) return true;
+    return s.normalizedName === normalizedName;
+  });
+
+  if (match) {
+    const nextLegal = match.legalName || incomingLegal;
+    const nextCnpj = match.cnpj || incomingCnpj;
+    const nextAddress = match.address || incomingAddress;
+    const nextCity = match.city || incomingCity;
+    const changed =
+      nextLegal !== match.legalName ||
+      nextCnpj !== match.cnpj ||
+      nextAddress !== match.address ||
+      nextCity !== match.city;
+    if (changed) {
+      await updateSupermarket(householdId, match.id, {
+        name: match.name,
+        legalName: nextLegal,
+        cnpj: nextCnpj,
+        address: nextAddress,
+        city: nextCity,
+        notes: match.notes || '',
+      });
+    }
+    return match.id;
+  }
+
+  return createSupermarket(householdId, uid, {
+    name,
+    legalName: incomingLegal,
+    cnpj: incomingCnpj,
+    address: incomingAddress,
+    city: incomingCity,
+    notes: '',
+  });
+}
+
+/**
+ * Explicit user-triggered demo loader: creates 4 realistic supermarket purchases
+ * with overlapping items and EANs so the comparative dashboard, catalog, and
+ * supermarket directory can be explored immediately.
+ */
+export async function loadSampleFourPurchases(
+  householdId: string,
+  uid: string,
+  userName: string,
+  existingCatalog: CatalogItem[] = [],
+  existingSupermarkets: Supermarket[] = [],
+): Promise<void> {
+  const now = new Date();
+  const daysAgo = (days: number) => {
+    const d = new Date(now.getTime() - days * 86400000);
+    return d.toISOString().slice(0, 10);
+  };
+
+  const sampleSupermarkets: ParsedSupermarketMeta[] = [
+    {
+      name: 'Carrefour',
+      legalName: 'CARREFOUR COMÉRCIO E INDÚSTRIA LTDA',
+      cnpj: '45.543.915/0001-81',
+      address: 'Av. Rebouças, 3970 - Pinheiros',
+      city: 'São Paulo / SP',
+    },
+    {
+      name: 'Assaí Atacadista',
+      legalName: 'SENDAS DISTRIBUIDORA S/A',
+      cnpj: '06.057.223/0001-71',
+      address: 'Av. Aricanduva, 5555 - Vila Matilde',
+      city: 'São Paulo / SP',
+    },
+    {
+      name: 'Pão de Açúcar',
+      legalName: 'COMPANHIA BRASILEIRA DE DISTRIBUIÇÃO',
+      cnpj: '47.508.411/0001-56',
+      address: 'Rua Teodoro Sampaio, 1933 - Pinheiros',
+      city: 'São Paulo / SP',
+    },
+  ];
+
+  const sampleTrips: Array<{
+    title: string;
+    supermarket: string;
+    purchaseDate: string;
+    source: ListSource;
+    status: ListStatus;
+    items: DraftReceiptItem[];
+  }> = [
+    {
+      title: 'Compra do Mês — Outubro',
+      supermarket: 'Carrefour',
+      purchaseDate: daysAgo(45),
+      source: 'xml',
+      status: 'completed',
+      items: [
+        { tempId: 's1', description: 'Arroz Tio João 5kg', ean: '7893500024996', quantity: 2, unit: 'pct', unitPrice: 29.9 },
+        { tempId: 's2', description: 'Feijão Carioca Camil 1kg', ean: '7896006711117', quantity: 3, unit: 'pct', unitPrice: 8.9 },
+        { tempId: 's3', description: 'Leite Integral Piracanjuba 1L', ean: '7898215151784', quantity: 6, unit: 'L', unitPrice: 5.59 },
+        { tempId: 's4', description: 'Café Pilão 500g', ean: '7896089011357', quantity: 2, unit: 'pct', unitPrice: 18.5 },
+        { tempId: 's5', description: 'Azeite Extra Virgem Gallo 500ml', ean: '5601252101015', quantity: 1, unit: 'un', unitPrice: 41.9 },
+        { tempId: 's6', description: 'Peito de Frango Sassami', quantity: 2, unit: 'kg', unitPrice: 23.9 },
+      ],
+    },
+    {
+      title: 'Reposição Quinzenal',
+      supermarket: 'Assaí Atacadista',
+      purchaseDate: daysAgo(30),
+      source: 'xml',
+      status: 'completed',
+      items: [
+        { tempId: 's7', description: 'Arroz Tio João 5kg', ean: '7893500024996', quantity: 2, unit: 'pct', unitPrice: 26.8 },
+        { tempId: 's8', description: 'Feijão Carioca Camil 1kg', ean: '7896006711117', quantity: 2, unit: 'pct', unitPrice: 7.99 },
+        { tempId: 's9', description: 'Leite Integral Piracanjuba 1L', ean: '7898215151784', quantity: 8, unit: 'L', unitPrice: 4.99 },
+        { tempId: 's10', description: 'Café Pilão 500g', ean: '7896089011357', quantity: 2, unit: 'pct', unitPrice: 19.2 },
+        { tempId: 's11', description: 'Detergente Ypê Neutro 500ml', ean: '7896098900208', quantity: 4, unit: 'un', unitPrice: 2.39 },
+        { tempId: 's12', description: 'Peito de Frango Sassami', quantity: 1.5, unit: 'kg', unitPrice: 20.9 },
+      ],
+    },
+    {
+      title: 'Compra da Semana',
+      supermarket: 'Pão de Açúcar',
+      purchaseDate: daysAgo(15),
+      source: 'pdf',
+      status: 'completed',
+      items: [
+        { tempId: 's13', description: 'Arroz Tio João 5kg', ean: '7893500024996', quantity: 1, unit: 'pct', unitPrice: 31.5 },
+        { tempId: 's14', description: 'Leite Integral Piracanjuba 1L', ean: '7898215151784', quantity: 6, unit: 'L', unitPrice: 5.89 },
+        { tempId: 's15', description: 'Café Pilão 500g', ean: '7896089011357', quantity: 1, unit: 'pct', unitPrice: 21.9 },
+        { tempId: 's16', description: 'Azeite Extra Virgem Gallo 500ml', ean: '5601252101015', quantity: 1, unit: 'un', unitPrice: 44.5 },
+        { tempId: 's17', description: 'Detergente Ypê Neutro 500ml', ean: '7896098900208', quantity: 3, unit: 'un', unitPrice: 2.79 },
+        { tempId: 's18', description: 'Banana Prata', quantity: 1.8, unit: 'kg', unitPrice: 7.99 },
+      ],
+    },
+    {
+      title: 'Lista Atual — Mercado',
+      supermarket: 'Assaí Atacadista',
+      purchaseDate: daysAgo(1),
+      source: 'manual',
+      status: 'active',
+      items: [
+        { tempId: 's19', description: 'Arroz Tio João 5kg', ean: '7893500024996', quantity: 2, unit: 'pct', unitPrice: 27.9 },
+        { tempId: 's20', description: 'Feijão Carioca Camil 1kg', ean: '7896006711117', quantity: 3, unit: 'pct', unitPrice: 8.49 },
+        { tempId: 's21', description: 'Leite Integral Piracanjuba 1L', ean: '7898215151784', quantity: 6, unit: 'L', unitPrice: 5.19 },
+        { tempId: 's22', description: 'Café Pilão 500g', ean: '7896089011357', quantity: 2, unit: 'pct', unitPrice: 20.5 },
+        { tempId: 's23', description: 'Azeite Extra Virgem Gallo 500ml', ean: '5601252101015', quantity: 1, unit: 'un', unitPrice: 38.9 },
+        { tempId: 's24', description: 'Peito de Frango Sassami', quantity: 2, unit: 'kg', unitPrice: 21.5 },
+      ],
+    },
+  ];
+
+  for (const mkt of sampleSupermarkets) {
+    await upsertSupermarketFromReceipt(householdId, uid, existingSupermarkets, mkt);
+  }
+
+  for (const trip of sampleTrips) {
+    await createShoppingListWithItems(
+      householdId,
+      uid,
+      userName,
+      {
+        title: trip.title,
+        supermarket: trip.supermarket,
+        purchaseDate: trip.purchaseDate,
+        source: trip.source,
+        status: trip.status,
+      },
+      trip.items,
+      existingCatalog,
+    );
+  }
+
+  await upsertCatalogItemsFromEntries(
+    householdId,
+    uid,
+    existingCatalog,
+    sampleTrips.flatMap((t) =>
+      t.items.map((i) => ({
+        description: i.description,
+        ean: i.ean,
+        unit: i.unit,
+        unitPrice: i.unitPrice,
+        photoThumb: i.photoThumb,
+      })),
+    ),
+  );
+}

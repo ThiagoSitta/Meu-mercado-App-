@@ -1,0 +1,1066 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { collection, doc, limit, onSnapshot, query } from 'firebase/firestore';
+import {
+  BarChart3,
+  FileUp,
+  Loader2,
+  LogOut,
+  Mic,
+  Package,
+  ShoppingBasket,
+  Store,
+  Users,
+} from 'lucide-react';
+import { auth, db, googleProvider, handleFirestoreError, OperationType } from './firebase';
+import type {
+  AppTab,
+  CatalogItem,
+  DraftReceiptItem,
+  Household,
+  HouseholdMember,
+  ItemUnit,
+  ListSource,
+  ListStatus,
+  ParsedSupermarketMeta,
+  ShoppingItem,
+  ShoppingList,
+  Supermarket,
+  UserProfile,
+} from './types';
+import {
+  addItemToActiveList,
+  addManyItemsToActiveList,
+  createCatalogItem,
+  createFamilyInvite,
+  createShoppingList,
+  createShoppingListWithItems,
+  createSupermarket,
+  deleteCatalogItem,
+  deleteItemFromList,
+  deleteShoppingListAndItems,
+  deleteSupermarket,
+  ensureUserAndHousehold,
+  finalizeShoppingList,
+  joinFamilyByInviteCode,
+  loadSampleFourPurchases,
+  regenerateHouseholdVoiceKey,
+  removeFamilyMember,
+  renameHousehold,
+  switchActiveHousehold,
+  toggleItemChecked,
+  updateCatalogItem,
+  updateItemInList,
+  updateShoppingListDetails,
+  updateSupermarket,
+  upsertCatalogItemsFromEntries,
+  upsertSupermarketFromReceipt,
+} from './services/groceryService';
+import { ShoppingListView } from './components/ShoppingListView';
+import { CatalogItemsView } from './components/CatalogItemsView';
+import { SupermarketsView } from './components/SupermarketsView';
+import { DashboardView } from './components/DashboardView';
+import { VoiceIntegrationView } from './components/VoiceIntegrationView';
+import { FamilyView } from './components/FamilyView';
+import { ReceiptImportModal } from './components/ReceiptImportModal';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { MarketBackdrop } from './components/MarketBackdrop';
+import { APP_VERSION, VersionNotesModal } from './components/VersionNotesModal';
+import { normalizeSupermarketName } from './utils/format';
+
+function getInitialUrlParams(): { tab: AppTab; inviteCode: string } {
+  if (typeof window === 'undefined') return { tab: 'lists', inviteCode: '' };
+  const params = new URLSearchParams(window.location.search);
+  const inviteCode = (params.get('convite') || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const tabParam = params.get('tab');
+  if (inviteCode) return { tab: 'family', inviteCode };
+  if (
+    tabParam === 'catalog' ||
+    tabParam === 'supermarkets' ||
+    tabParam === 'dashboard' ||
+    tabParam === 'voice' ||
+    tabParam === 'family'
+  ) {
+    return { tab: tabParam, inviteCode: '' };
+  }
+  return { tab: 'lists', inviteCode: '' };
+}
+
+export default function App() {
+  const initialParams = useMemo(() => getInitialUrlParams(), []);
+
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [household, setHousehold] = useState<Household | null>(null);
+  const [members, setMembers] = useState<HouseholdMember[]>([]);
+  const [lists, setLists] = useState<ShoppingList[]>([]);
+  const [allItems, setAllItems] = useState<ShoppingItem[]>([]);
+  const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
+  const [supermarkets, setSupermarkets] = useState<Supermarket[]>([]);
+  const [loadingData, setLoadingData] = useState(true);
+
+  const [activeTab, setActiveTab] = useState<AppTab>(initialParams.tab);
+  const [pendingInviteCode, setPendingInviteCode] = useState<string>(initialParams.inviteCode);
+  const [selectedListId, setSelectedListId] = useState<string | null>(null);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [versionNotesOpen, setVersionNotesOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => {
+      setToast((curr) => (curr === msg ? null : curr));
+    }, 3200);
+  }, []);
+
+  const bootstrapProfile = useCallback(async (firebaseUser: User) => {
+    try {
+      setAuthError(null);
+      setLoadingData(true);
+      const ensured = await ensureUserAndHousehold(firebaseUser);
+      setProfile(ensured);
+    } catch (err) {
+      console.error('Failed to bootstrap profile:', err);
+      setAuthError('Não foi possível carregar seu espaço familiar. Tente novamente.');
+      setLoadingData(false);
+    }
+  }, []);
+
+  // 1. Auth subscription
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
+      setUser(firebaseUser);
+      setAuthReady(true);
+      if (!firebaseUser) {
+        setProfile(null);
+        setHousehold(null);
+        setMembers([]);
+        setLists([]);
+        setAllItems([]);
+        setCatalogItems([]);
+        setSupermarkets([]);
+        setLoadingData(false);
+        return;
+      }
+
+      await bootstrapProfile(firebaseUser);
+    });
+    return unsub;
+  }, [bootstrapProfile]);
+
+  // 2. Live UserProfile listener (only attach after initial bootstrap succeeds)
+  const uid = user?.uid ?? null;
+  const hasBootstrappedProfile = Boolean(profile?.uid && uid && profile.uid === uid);
+  useEffect(() => {
+    if (!authReady || !uid || !hasBootstrappedProfile) return;
+    const path = `users/${uid}`;
+    const unsub = onSnapshot(
+      doc(db, 'users', uid),
+      (snap) => {
+        if (snap.exists()) {
+          setProfile(snap.data() as UserProfile);
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.GET, path),
+    );
+    return unsub;
+  }, [authReady, uid, hasBootstrappedProfile]);
+
+  // 3. Live Household, Members, Lists, and Items listeners
+  const activeHouseholdId = profile?.activeHouseholdId ?? null;
+  useEffect(() => {
+    if (!authReady || !uid || !activeHouseholdId) return;
+
+    setLoadingData(true);
+
+    const householdPath = `households/${activeHouseholdId}`;
+    const unsubHousehold = onSnapshot(
+      doc(db, 'households', activeHouseholdId),
+      (snap) => {
+        if (snap.exists()) {
+          setHousehold({ id: snap.id, ...(snap.data() as Omit<Household, 'id'>) });
+        } else {
+          setHousehold(null);
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.GET, householdPath),
+    );
+
+    const membersPath = `households/${activeHouseholdId}/members`;
+    const unsubMembers = onSnapshot(
+      query(collection(db, 'households', activeHouseholdId, 'members'), limit(20)),
+      (snap) => {
+        setMembers(snap.docs.map((d) => d.data() as HouseholdMember));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, membersPath),
+    );
+
+    const listsPath = `households/${activeHouseholdId}/lists`;
+    const unsubLists = onSnapshot(
+      query(collection(db, 'households', activeHouseholdId, 'lists'), limit(50)),
+      (snap) => {
+        const fetched = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<ShoppingList, 'id'>) }))
+          .sort((a, b) => {
+            // Active lists first, then newest purchaseDate
+            if (a.status !== b.status) return a.status === 'active' ? -1 : 1;
+            if (b.purchaseDate !== a.purchaseDate) {
+              return b.purchaseDate.localeCompare(a.purchaseDate);
+            }
+            return (b.createdAt?.seconds ?? 0) - (a.createdAt?.seconds ?? 0);
+          });
+        setLists(fetched);
+        setLoadingData(false);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, listsPath),
+    );
+
+    const itemsPath = `households/${activeHouseholdId}/items`;
+    const unsubItems = onSnapshot(
+      query(collection(db, 'households', activeHouseholdId, 'items'), limit(400)),
+      (snap) => {
+        const fetched = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<ShoppingItem, 'id'>) }))
+          .sort((a, b) => (a.createdAt?.seconds ?? 0) - (b.createdAt?.seconds ?? 0));
+        setAllItems(fetched);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, itemsPath),
+    );
+
+    const catalogPath = `households/${activeHouseholdId}/catalogItems`;
+    const unsubCatalog = onSnapshot(
+      query(collection(db, 'households', activeHouseholdId, 'catalogItems'), limit(300)),
+      (snap) => {
+        const fetched = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<CatalogItem, 'id'>) }))
+          .sort((a, b) => a.description.localeCompare(b.description, 'pt-BR'));
+        setCatalogItems(fetched);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, catalogPath),
+    );
+
+    const supermarketsPath = `households/${activeHouseholdId}/supermarkets`;
+    const unsubSupermarkets = onSnapshot(
+      query(collection(db, 'households', activeHouseholdId, 'supermarkets'), limit(100)),
+      (snap) => {
+        const fetched = snap.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<Supermarket, 'id'>) }))
+          .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+        setSupermarkets(fetched);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, supermarketsPath),
+    );
+
+    return () => {
+      unsubHousehold();
+      unsubMembers();
+      unsubLists();
+      unsubItems();
+      unsubCatalog();
+      unsubSupermarkets();
+    };
+  }, [authReady, uid, activeHouseholdId]);
+
+  // Maintain valid selectedListId
+  useEffect(() => {
+    if (lists.length === 0) {
+      setSelectedListId(null);
+      return;
+    }
+    if (!selectedListId || !lists.some((l) => l.id === selectedListId)) {
+      setSelectedListId(lists[0].id);
+    }
+  }, [lists, selectedListId]);
+
+  const selectedList = useMemo(
+    () => lists.find((l) => l.id === selectedListId) ?? lists[0] ?? null,
+    [lists, selectedListId],
+  );
+
+  const activeEditableList = useMemo(() => {
+    if (selectedList?.status === 'active') return selectedList;
+    return lists.find((l) => l.status === 'active') ?? null;
+  }, [lists, selectedList]);
+
+  const selectedListItems = useMemo(() => {
+    if (!selectedList) return [];
+    return allItems.filter((i) => i.listId === selectedList.id);
+  }, [allItems, selectedList]);
+
+  const knownProductSuggestions = useMemo(() => {
+    const map = new Map<string, string>();
+    catalogItems.forEach((c) => {
+      if (!map.has(c.normalizedKey)) map.set(c.normalizedKey, c.description);
+    });
+    allItems.forEach((i) => {
+      if (!map.has(i.normalizedKey)) map.set(i.normalizedKey, i.description);
+    });
+    return Array.from(map.values()).slice(0, 100);
+  }, [catalogItems, allItems]);
+
+  const isOwner = Boolean(household && uid && household.ownerId === uid);
+
+  // Sync queued Google Home / Alexa webhook commands into the active editable list
+  const syncVoiceQueue = useCallback(async (): Promise<number> => {
+    if (!household?.voiceWebhookKey || !activeHouseholdId || !uid || !profile) return 0;
+    const targetList = activeEditableList;
+    if (!targetList) return 0;
+
+    try {
+      const res = await fetch('/api/integrations/voice-queue/consume', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: household.voiceWebhookKey }),
+      });
+      if (!res.ok) return 0;
+      const data = (await res.json()) as {
+        entries?: Array<{
+          items: Array<{ description: string; quantity: number; unit: ItemUnit; unitPrice: number }>;
+        }>;
+      };
+      const flatItems = (data.entries || []).flatMap((e) => e.items || []);
+      if (flatItems.length === 0) return 0;
+
+      const existingForTarget = allItems.filter((i) => i.listId === targetList.id);
+      const added = await addManyItemsToActiveList(
+        activeHouseholdId,
+        targetList,
+        uid,
+        `${profile.displayName} (Voz)`,
+        flatItems,
+        existingForTarget,
+      );
+      if (added > 0) {
+        showToast(`${added} item(ns) recebidos por comando de voz.`);
+      }
+      return added;
+    } catch {
+      return 0;
+    }
+  }, [household?.voiceWebhookKey, activeHouseholdId, uid, profile, activeEditableList, allItems, showToast]);
+
+  // Check voice webhook queue when returning focus to the app
+  useEffect(() => {
+    const onFocus = () => {
+      void syncVoiceQueue();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [syncVoiceQueue]);
+
+  const handleGoogleSignIn = async () => {
+    setSigningIn(true);
+    setAuthError(null);
+    try {
+      if (user) {
+        await bootstrapProfile(user);
+      } else {
+        await signInWithPopup(auth, googleProvider);
+      }
+    } catch (err) {
+      console.error('Sign-in error:', err);
+      setAuthError('Não foi possível concluir o login com Google. Verifique se o pop-up foi permitido.');
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    await signOut(auth);
+  };
+
+  // Loading auth or bootstrapping user profile
+  if (!authReady || (user && !profile && loadingData && !authError)) {
+    return (
+      <div className="relative min-h-screen flex items-center justify-center">
+        <MarketBackdrop />
+        <Loader2 className="relative z-10 w-6 h-6 text-emerald-600 animate-spin" />
+      </div>
+    );
+  }
+
+  // Signed-out login screen
+  if (!user || !profile) {
+    return (
+      <div className="relative min-h-screen flex flex-col">
+        <MarketBackdrop />
+        <header className="relative z-10 w-full max-w-6xl mx-auto px-6 py-5 flex items-center justify-between gap-8">
+          <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
+            <span className="w-8 h-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center">
+              <ShoppingBasket className="w-4 h-4" />
+            </span>
+            <span className="text-lg font-bold tracking-tight text-slate-900">
+              Meu App Mercado
+            </span>
+          </div>
+          <PWAInstallButton compact />
+        </header>
+
+        <main className="relative z-10 flex-1 w-full max-w-6xl mx-auto px-6 py-10 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
+          <div className="lg:col-span-7 space-y-6">
+            <h1
+              className="text-3xl sm:text-5xl font-bold text-slate-900 tracking-tight leading-[1.12]"
+              style={{ textWrap: 'balance' }}
+            >
+              Controle simples de gastos e listas de mercado para toda a família.
+            </h1>
+            <p className="text-base text-slate-600 max-w-xl leading-relaxed">
+              Calcule o total da compra automaticamente por supermercado, importe cupons fiscais em XML ou PDF, compare variações de preço nas últimas compras e atualize a mesma lista em tempo real no Android e na Web.
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 max-w-xl">
+              <div className="border-t border-slate-200 pt-3">
+                <div className="text-sm font-semibold text-slate-900">
+                  Cupom XML, PDF e inclusão manual
+                </div>
+                <p className="text-xs text-slate-600 mt-1">
+                  Importe notas NFC-e/PDF automaticamente ou adicione itens com miniatura de foto.
+                </p>
+              </div>
+              <div className="border-t border-slate-200 pt-3">
+                <div className="text-sm font-semibold text-slate-900">
+                  Comparativo das últimas 4+ compras
+                </div>
+                <p className="text-xs text-slate-600 mt-1">
+                  Identificação automática de produtos iguais com variação de preço entre mercados.
+                </p>
+              </div>
+              <div className="border-t border-slate-200 pt-3">
+                <div className="text-sm font-semibold text-slate-900">
+                  Sincronização familiar em tempo real
+                </div>
+                <p className="text-xs text-slate-600 mt-1">
+                  Compartilhe um código com familiares para marcarem itens juntos no corredor.
+                </p>
+              </div>
+              <div className="border-t border-slate-200 pt-3">
+                <div className="text-sm font-semibold text-slate-900">
+                  Voz, Google Home e Alexa
+                </div>
+                <p className="text-xs text-slate-600 mt-1">
+                  Dite produtos pelo microfone ou conecte rotinas da Alexa e Google Assistente.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="lg:col-span-5">
+            <div className="rounded-2xl bg-white border border-slate-200 p-7 sm:p-8 space-y-5">
+              <div>
+                <h2 className="text-xl font-bold text-slate-900">
+                  Entrar no Meu App Mercado
+                </h2>
+                <p className="text-sm text-slate-500 mt-1">
+                  Use sua conta Google para sincronizar suas listas entre o celular Android e o computador.
+                </p>
+              </div>
+
+              {pendingInviteCode && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800">
+                  Convite familiar detectado: <strong className="font-mono">{pendingInviteCode}</strong>. Entre abaixo para aceitar.
+                </div>
+              )}
+
+              <button
+                type="button"
+                disabled={signingIn}
+                onClick={handleGoogleSignIn}
+                className="w-full min-h-[48px] inline-flex items-center justify-center gap-3 rounded-xl bg-emerald-600 px-5 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 transition-colors"
+              >
+                {signingIn ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <svg className="w-4 h-4" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      fill="currentColor"
+                      d="M21.35 11.1h-9.18v2.98h5.27c-.23 1.49-1.71 4.38-5.27 4.38-3.17 0-5.76-2.63-5.76-5.86s2.59-5.86 5.76-5.86c1.81 0 3.02.77 3.71 1.43l2.53-2.44C16.78 4.21 14.68 3.3 12.17 3.3 7.1 3.3 3 7.4 3 12.47s4.1 9.17 9.17 9.17c5.29 0 8.8-3.72 8.8-8.95 0-.6-.06-1.06-.15-1.59Z"
+                    />
+                  </svg>
+                )}
+                <span>{signingIn ? 'Conectando...' : 'Continuar com Google'}</span>
+              </button>
+
+              {authError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+                  {authError}
+                </div>
+              )}
+
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Seus dados e histórico de compras ficam protegidos na sua conta familiar e sincronizados em tempo real.
+              </p>
+            </div>
+          </div>
+        </main>
+
+        <footer className="relative z-10 w-full max-w-6xl mx-auto px-6 py-4 flex items-center justify-between text-xs text-slate-500">
+          <span>Meu App Mercado</span>
+          <button
+            type="button"
+            onClick={() => setVersionNotesOpen(true)}
+            className="font-mono tabular-nums text-slate-500 hover:text-emerald-700 underline underline-offset-4 transition-colors"
+          >
+            Versão {APP_VERSION} · Notas da versão
+          </button>
+        </footer>
+
+        <VersionNotesModal
+          open={versionNotesOpen}
+          onClose={() => setVersionNotesOpen(false)}
+        />
+        <OfflineIndicator />
+      </div>
+    );
+  }
+
+  const navItems: Array<{ id: AppTab; label: string; shortLabel: string; icon: React.ReactNode }> = [
+    { id: 'lists', label: 'Listas de Compras', shortLabel: 'Compras', icon: <ShoppingBasket className="w-5 h-5" /> },
+    { id: 'catalog', label: 'Cadastro de Itens', shortLabel: 'Itens', icon: <Package className="w-5 h-5" /> },
+    { id: 'supermarkets', label: 'Supermercados', shortLabel: 'Mercados', icon: <Store className="w-5 h-5" /> },
+    { id: 'dashboard', label: 'Dashboard', shortLabel: 'Dashboard', icon: <BarChart3 className="w-5 h-5" /> },
+    { id: 'voice', label: 'Voz & Assistentes', shortLabel: 'Voz', icon: <Mic className="w-5 h-5" /> },
+    { id: 'family', label: 'Família & App', shortLabel: 'Família', icon: <Users className="w-5 h-5" /> },
+  ];
+
+  const mobileNavItems: Array<{
+    id: AppTab;
+    matchTabs: AppTab[];
+    shortLabel: string;
+    icon: React.ReactNode;
+  }> = [
+    { id: 'lists', matchTabs: ['lists'], shortLabel: 'Compras', icon: <ShoppingBasket className="w-5 h-5" /> },
+    { id: 'catalog', matchTabs: ['catalog', 'supermarkets'], shortLabel: 'Cadastros', icon: <Package className="w-5 h-5" /> },
+    { id: 'dashboard', matchTabs: ['dashboard'], shortLabel: 'Dashboard', icon: <BarChart3 className="w-5 h-5" /> },
+    { id: 'voice', matchTabs: ['voice'], shortLabel: 'Voz', icon: <Mic className="w-5 h-5" /> },
+    { id: 'family', matchTabs: ['family'], shortLabel: 'Família', icon: <Users className="w-5 h-5" /> },
+  ];
+
+  const handleSaveReceipt = async (payload: {
+    title: string;
+    supermarket: string;
+    supermarketMeta?: ParsedSupermarketMeta;
+    purchaseDate: string;
+    source: ListSource;
+    status: ListStatus;
+    items: DraftReceiptItem[];
+  }) => {
+    if (!activeHouseholdId || !uid) return;
+
+    await upsertSupermarketFromReceipt(
+      activeHouseholdId,
+      uid,
+      supermarkets,
+      payload.supermarketMeta ?? { name: payload.supermarket },
+    );
+
+    const newId = await createShoppingListWithItems(
+      activeHouseholdId,
+      uid,
+      profile.displayName,
+      {
+        title: payload.title,
+        supermarket: payload.supermarket,
+        purchaseDate: payload.purchaseDate,
+        source: payload.source,
+        status: payload.status,
+      },
+      payload.items,
+      catalogItems,
+    );
+
+    await upsertCatalogItemsFromEntries(
+      activeHouseholdId,
+      uid,
+      catalogItems,
+      payload.items.map((i) => ({
+        description: i.description,
+        ean: i.ean,
+        unit: i.unit,
+        unitPrice: i.unitPrice,
+        photoThumb: i.photoThumb,
+      })),
+    );
+
+    setSelectedListId(newId);
+    setActiveTab('lists');
+    showToast(`Cupom de ${payload.supermarket} importado com ${payload.items.length} itens.`);
+  };
+
+  const handleLoadDemo = async () => {
+    if (!activeHouseholdId || !uid) return;
+    await loadSampleFourPurchases(
+      activeHouseholdId,
+      uid,
+      profile.displayName,
+      catalogItems,
+      supermarkets,
+    );
+    showToast('4 compras de exemplo, itens e supermercados adicionados.');
+  };
+
+  return (
+    <div className="relative min-h-screen text-slate-900 flex flex-col lg:flex-row">
+      <MarketBackdrop />
+
+      {/* Desktop Sidebar (240px) */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:fixed lg:inset-y-0 bg-white/92 backdrop-blur-md border-r border-slate-200 z-30">
+        <div className="h-16 px-5 flex items-center gap-2.5 border-b border-slate-100">
+          <span className="w-8 h-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+            <ShoppingBasket className="w-4 h-4" />
+          </span>
+          <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap">
+            Meu App Mercado
+          </span>
+        </div>
+
+        <nav className="flex-1 px-3 py-4 space-y-1">
+          {navItems.map((item) => {
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`w-full min-h-[44px] flex items-center gap-3 px-3.5 rounded-xl text-sm font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-emerald-50 text-emerald-800'
+                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+              >
+                <span className={active ? 'text-emerald-600' : 'text-slate-400'}>
+                  {item.icon}
+                </span>
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="p-4 border-t border-slate-100 space-y-3">
+          <PWAInstallButton />
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-slate-900 truncate">
+                {profile.displayName}
+              </div>
+              <div className="text-[11px] text-slate-500 truncate">
+                {household?.name || 'Minha Casa'}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              title="Sair"
+              aria-label="Sair da conta"
+              className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-100 shrink-0"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
+            <span className="font-mono tabular-nums">Versão {APP_VERSION}</span>
+            <button
+              type="button"
+              onClick={() => setVersionNotesOpen(true)}
+              className="text-slate-500 hover:text-emerald-700 underline underline-offset-2 transition-colors whitespace-nowrap"
+            >
+              Notas da versão
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Column */}
+      <div className="relative z-10 flex-1 lg:pl-60 flex flex-col min-w-0">
+        {/* Top Bar (52px mobile / 64px desktop) */}
+        <header className="sticky top-0 z-20 h-14 lg:h-16 bg-white/90 backdrop-blur-md border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span className="lg:hidden w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+              <ShoppingBasket className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <h1 className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                <span className="lg:hidden">Meu App Mercado</span>
+                <span className="hidden lg:inline">
+                  {navItems.find((n) => n.id === activeTab)?.label}
+                </span>
+              </h1>
+              <p className="hidden sm:block text-[11px] text-slate-500 truncate">
+                {household?.name || 'Minha Casa'} · {members.length}{' '}
+                {members.length === 1 ? 'membro' : 'membros'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setImportModalOpen(true)}
+              className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors whitespace-nowrap"
+            >
+              <FileUp className="w-4 h-4" />
+              <span>Importar XML/PDF</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              aria-label="Sair"
+              className="lg:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl border border-slate-200 text-slate-600 hover:bg-slate-50"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        </header>
+
+        {/* Main Viewport */}
+        <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 sm:py-7 pb-24 lg:pb-10">
+          {activeTab === 'lists' && (
+            <ShoppingListView
+              lists={lists}
+              selectedListId={selectedList?.id ?? null}
+              onSelectList={setSelectedListId}
+              items={selectedListItems}
+              catalogItems={catalogItems}
+              registeredSupermarkets={supermarkets}
+              loadingItems={loadingData}
+              knownProductSuggestions={knownProductSuggestions}
+              onCreateList={async (input) => {
+                if (!activeHouseholdId || !uid) return;
+                const id = await createShoppingList(activeHouseholdId, uid, input);
+                await upsertSupermarketFromReceipt(activeHouseholdId, uid, supermarkets, {
+                  name: input.supermarket,
+                });
+                setSelectedListId(id);
+                showToast(`Lista "${input.title}" criada.`);
+              }}
+              onUpdateListDetails={async (listId, input) => {
+                if (!activeHouseholdId || !uid) return;
+                await updateShoppingListDetails(activeHouseholdId, listId, input);
+                await upsertSupermarketFromReceipt(activeHouseholdId, uid, supermarkets, {
+                  name: input.supermarket,
+                });
+                showToast('Detalhes da compra atualizados.');
+              }}
+              onFinalizeList={async (listId) => {
+                if (!activeHouseholdId) return;
+                await finalizeShoppingList(activeHouseholdId, listId, selectedListItems);
+                showToast('Compra finalizada e registrada no Dashboard!');
+              }}
+              onDeleteList={async (listId) => {
+                if (!activeHouseholdId) return;
+                await deleteShoppingListAndItems(activeHouseholdId, listId);
+                showToast('Lista excluída.');
+              }}
+              onAddItem={async (input) => {
+                if (!activeHouseholdId || !uid || !selectedList) return;
+                await addItemToActiveList(
+                  activeHouseholdId,
+                  selectedList,
+                  uid,
+                  profile.displayName,
+                  input,
+                  selectedListItems,
+                );
+                await upsertCatalogItemsFromEntries(activeHouseholdId, uid, catalogItems, [input]);
+              }}
+              onUpdateItem={async (item, updates) => {
+                if (!activeHouseholdId || !uid || !selectedList) return;
+                await updateItemInList(
+                  activeHouseholdId,
+                  selectedList,
+                  item,
+                  updates,
+                  selectedListItems,
+                );
+                await upsertCatalogItemsFromEntries(activeHouseholdId, uid, catalogItems, [updates]);
+              }}
+              onToggleItemChecked={async (itemId, checked) => {
+                if (!activeHouseholdId) return;
+                await toggleItemChecked(activeHouseholdId, itemId, checked);
+              }}
+              onDeleteItem={async (itemId) => {
+                if (!activeHouseholdId || !selectedList) return;
+                await deleteItemFromList(activeHouseholdId, selectedList, itemId, selectedListItems);
+              }}
+              onOpenImportModal={() => setImportModalOpen(true)}
+              onLoadDemoPurchases={handleLoadDemo}
+            />
+          )}
+
+          {activeTab === 'catalog' && (
+            <CatalogItemsView
+              catalogItems={catalogItems}
+              allListItems={allItems}
+              loading={loadingData}
+              hasActiveList={Boolean(activeEditableList)}
+              activeListTitle={activeEditableList?.title}
+              onSwitchTab={(tab) => setActiveTab(tab)}
+              onCreateItem={async (input) => {
+                if (!activeHouseholdId || !uid) return;
+                await createCatalogItem(activeHouseholdId, uid, input);
+                showToast(`Item "${input.description}" cadastrado.`);
+              }}
+              onUpdateItem={async (item, updates) => {
+                if (!activeHouseholdId) return 0;
+                const synced = await updateCatalogItem(
+                  activeHouseholdId,
+                  item,
+                  updates,
+                  allItems,
+                );
+                showToast(
+                  synced > 0
+                    ? `Item atualizado e sincronizado em ${synced} registro(s) de compras.`
+                    : 'Item atualizado no cadastro.',
+                );
+                return synced;
+              }}
+              onDeleteItem={async (catalogId) => {
+                if (!activeHouseholdId) return;
+                await deleteCatalogItem(activeHouseholdId, catalogId);
+                showToast('Item removido do cadastro.');
+              }}
+              onSyncFromLists={async () => {
+                if (!activeHouseholdId || !uid) return { created: 0, updated: 0 };
+                const res = await upsertCatalogItemsFromEntries(
+                  activeHouseholdId,
+                  uid,
+                  catalogItems,
+                  allItems.map((i) => ({
+                    description: i.description,
+                    ean: i.ean,
+                    unit: i.unit,
+                    unitPrice: i.unitPrice,
+                    photoThumb: i.photoThumb,
+                  })),
+                );
+                if (res.created > 0 || res.updated > 0) {
+                  showToast(
+                    `Catálogo sincronizado: ${res.created} novo(s), ${res.updated} atualizado(s).`,
+                  );
+                } else {
+                  showToast('Todos os itens das compras já estão no cadastro.');
+                }
+                return res;
+              }}
+              onQuickAddToActiveList={async (catItem) => {
+                if (!activeHouseholdId || !uid || !activeEditableList) return;
+                const currentTargetItems = allItems.filter(
+                  (i) => i.listId === activeEditableList.id,
+                );
+                await addItemToActiveList(
+                  activeHouseholdId,
+                  activeEditableList,
+                  uid,
+                  profile.displayName,
+                  {
+                    description: catItem.description,
+                    ean: catItem.ean,
+                    quantity: 1,
+                    unit: catItem.defaultUnit,
+                    unitPrice: catItem.lastUnitPrice,
+                    photoThumb: catItem.photoThumb,
+                  },
+                  currentTargetItems,
+                );
+                showToast(`"${catItem.description}" incluído em "${activeEditableList.title}".`);
+              }}
+            />
+          )}
+
+          {activeTab === 'supermarkets' && (
+            <SupermarketsView
+              supermarkets={supermarkets}
+              lists={lists}
+              loading={loadingData}
+              onSwitchTab={(tab) => setActiveTab(tab)}
+              onCreateSupermarket={async (input) => {
+                if (!activeHouseholdId || !uid) return;
+                await createSupermarket(activeHouseholdId, uid, input);
+                showToast(`Supermercado "${input.name}" cadastrado.`);
+              }}
+              onUpdateSupermarket={async (supermarketId, updates) => {
+                if (!activeHouseholdId) return;
+                await updateSupermarket(activeHouseholdId, supermarketId, updates);
+                showToast('Supermercado atualizado.');
+              }}
+              onDeleteSupermarket={async (supermarketId) => {
+                if (!activeHouseholdId) return;
+                await deleteSupermarket(activeHouseholdId, supermarketId);
+                showToast('Supermercado removido do cadastro.');
+              }}
+              onSyncFromLists={async () => {
+                if (!activeHouseholdId || !uid) return 0;
+                const seen = new Set<string>(supermarkets.map((s) => s.normalizedName));
+                let added = 0;
+                for (const l of lists) {
+                  const clean = l.supermarket.trim();
+                  if (!clean) continue;
+                  const norm = normalizeSupermarketName(clean);
+                  if (seen.has(norm)) continue;
+                  seen.add(norm);
+                  await upsertSupermarketFromReceipt(activeHouseholdId, uid, supermarkets, {
+                    name: clean,
+                  });
+                  added += 1;
+                }
+                showToast(
+                  added > 0
+                    ? `${added} supermercado(s) importado(s) das compras.`
+                    : 'Todos os supermercados das compras já estão cadastrados.',
+                );
+                return added;
+              }}
+            />
+          )}
+
+          {activeTab === 'dashboard' && (
+            <DashboardView
+              lists={lists}
+              allItems={allItems}
+              catalogItems={catalogItems}
+              loading={loadingData}
+              onOpenImportModal={() => setImportModalOpen(true)}
+              onLoadDemoPurchases={handleLoadDemo}
+            />
+          )}
+
+          {activeTab === 'voice' && (
+            <VoiceIntegrationView
+              household={household}
+              isOwner={isOwner}
+              activeList={activeEditableList}
+              onAddParsedItems={async (items) => {
+                if (!activeHouseholdId || !uid || !activeEditableList) return;
+                const currentTargetItems = allItems.filter(
+                  (i) => i.listId === activeEditableList.id,
+                );
+                await addManyItemsToActiveList(
+                  activeHouseholdId,
+                  activeEditableList,
+                  uid,
+                  profile.displayName,
+                  items,
+                  currentTargetItems,
+                );
+              }}
+              onRegenerateVoiceKey={async () => {
+                if (!activeHouseholdId) return;
+                await regenerateHouseholdVoiceKey(activeHouseholdId);
+                showToast('Nova chave de webhook gerada.');
+              }}
+              onSyncVoiceQueue={syncVoiceQueue}
+            />
+          )}
+
+          {activeTab === 'family' && (
+            <FamilyView
+              profile={profile}
+              household={household}
+              members={members}
+              isOwner={isOwner}
+              initialInviteCode={pendingInviteCode}
+              onRenameHousehold={async (name) => {
+                if (!activeHouseholdId) return;
+                await renameHousehold(activeHouseholdId, name);
+                showToast('Nome da família atualizado.');
+              }}
+              onCreateInvite={async () => {
+                if (!activeHouseholdId || !uid || !household) {
+                  throw new Error('Espaço familiar indisponível.');
+                }
+                return createFamilyInvite(activeHouseholdId, household.name, uid);
+              }}
+              onJoinByCode={async (code) => {
+                const res = await joinFamilyByInviteCode(user, profile, code);
+                setPendingInviteCode('');
+                // Clean invite param from URL
+                if (window.location.search.includes('convite=')) {
+                  window.history.replaceState({}, '', '/');
+                }
+                showToast(`Conectado à família "${res.householdName}"!`);
+                return res;
+              }}
+              onRemoveMember={async (memberUid) => {
+                if (!activeHouseholdId) return;
+                await removeFamilyMember(activeHouseholdId, memberUid);
+                showToast('Membro removido da família.');
+              }}
+              onSwitchHousehold={async (targetId) => {
+                await switchActiveHousehold(profile.uid, profile.householdIds, targetId);
+                showToast('Espaço familiar alterado.');
+              }}
+            />
+          )}
+          <div className="lg:hidden pt-6 text-center">
+            <button
+              type="button"
+              onClick={() => setVersionNotesOpen(true)}
+              className="text-xs font-mono tabular-nums text-slate-500 hover:text-emerald-700 underline underline-offset-4"
+            >
+              Meu App Mercado · Versão {APP_VERSION} · Notas da versão
+            </button>
+          </div>
+        </main>
+      </div>
+
+      {/* Mobile Bottom Tab Bar (60px, fits well within 15% mobile sticky cap with 56px top bar) */}
+      <nav
+        aria-label="Navegação principal"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
+      >
+        <div className="grid grid-cols-5 h-15 items-center">
+          {mobileNavItems.map((item) => {
+            const active = item.matchTabs.includes(activeTab);
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                  active ? 'text-emerald-700' : 'text-slate-500'
+                }`}
+              >
+                {item.icon}
+                <span className="text-[10px] font-semibold tracking-tight whitespace-nowrap">
+                  {item.shortLabel}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* Receipt XML/PDF Import Modal */}
+      <ReceiptImportModal
+        open={importModalOpen}
+        supermarkets={supermarkets}
+        onClose={() => setImportModalOpen(false)}
+        onSaveReceipt={handleSaveReceipt}
+      />
+
+      {/* Version 1.0 Release Notes Modal */}
+      <VersionNotesModal
+        open={versionNotesOpen}
+        onClose={() => setVersionNotesOpen(false)}
+      />
+
+      {/* Toast Feedback */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-20 lg:bottom-6 right-4 z-50 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-medium text-white shadow-lg"
+        >
+          {toast}
+        </div>
+      )}
+
+      <OfflineIndicator />
+    </div>
+  );
+}
