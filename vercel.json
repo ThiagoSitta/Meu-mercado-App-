@@ -1,7 +1,22 @@
 {
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "Cross-Origin-Opener-Policy",
+          "value": "same-origin-allow-popups"
+        }
+      ]
+    }
+  ],
   "rewrites": [
+    {
+      "source": "/__/auth/(.*)",
+      "destination": "https://app--financas.firebaseapp.com/__/auth/$1"
+    },
     {
       "source": "/api/(.*)",
       "destination": "/api/index.ts"

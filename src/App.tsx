@@ -1,5 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import { collection, doc, limit, onSnapshot, query } from 'firebase/firestore';
 import {
   BarChart3,
@@ -87,6 +94,63 @@ function getInitialUrlParams(): { tab: AppTab; inviteCode: string } {
   return { tab: 'lists', inviteCode: '' };
 }
 
+function formatFirebaseAuthError(err: unknown): { message: string; suggestRedirect: boolean } {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
+
+  switch (code) {
+    case 'auth/unauthorized-domain':
+      return {
+        message: `O domínio "${hostname}" ainda não está autorizado no Firebase. Adicione exatamente "${hostname}" em Firebase Console → Authentication → Settings → Authorized domains.`,
+        suggestRedirect: false,
+      };
+    case 'auth/popup-blocked':
+      return {
+        message:
+          'O navegador bloqueou a janela de login (pop-up). Permita pop-ups para este site ou use a opção "Entrar na mesma aba" abaixo.',
+        suggestRedirect: true,
+      };
+    case 'auth/operation-not-supported-in-this-environment':
+    case 'auth/web-storage-unsupported':
+      return {
+        message:
+          'Este navegador não suporta login por pop-up. Use a opção "Entrar na mesma aba" abaixo.',
+        suggestRedirect: true,
+      };
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return {
+        message: 'A janela de login foi fechada antes de concluir. Tente novamente.',
+        suggestRedirect: false,
+      };
+    case 'auth/network-request-failed':
+      return {
+        message: 'Falha de rede ao conectar com o Google. Verifique sua conexão e tente novamente.',
+        suggestRedirect: false,
+      };
+    case 'auth/operation-not-allowed':
+      return {
+        message:
+          'O provedor de login Google não está habilitado no projeto Firebase (auth/operation-not-allowed).',
+        suggestRedirect: false,
+      };
+    default: {
+      const detail = code
+        ? ` (${code})`
+        : err instanceof Error && err.message
+          ? ` (${err.message})`
+          : '';
+      return {
+        message: `Não foi possível concluir o login com Google${detail}. Tente novamente ou use "Entrar na mesma aba".`,
+        suggestRedirect: true,
+      };
+    }
+  }
+}
+
 export default function App() {
   const initialParams = useMemo(() => getInitialUrlParams(), []);
 
@@ -94,6 +158,7 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [suggestRedirectLogin, setSuggestRedirectLogin] = useState(false);
 
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [household, setHousehold] = useState<Household | null>(null);
@@ -131,8 +196,15 @@ export default function App() {
     }
   }, []);
 
-  // 1. Auth subscription
+  // 1. Auth subscription (+ finalize redirect login if user returned from same-tab Google sign-in)
   useEffect(() => {
+    void getRedirectResult(auth).catch((err) => {
+      console.error('Redirect sign-in error:', err);
+      const formatted = formatFirebaseAuthError(err);
+      setAuthError(formatted.message);
+      setSuggestRedirectLogin(formatted.suggestRedirect);
+    });
+
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
       setUser(firebaseUser);
       setAuthReady(true);
@@ -356,6 +428,7 @@ export default function App() {
   const handleGoogleSignIn = async () => {
     setSigningIn(true);
     setAuthError(null);
+    setSuggestRedirectLogin(false);
     try {
       if (user) {
         await bootstrapProfile(user);
@@ -364,8 +437,23 @@ export default function App() {
       }
     } catch (err) {
       console.error('Sign-in error:', err);
-      setAuthError('Não foi possível concluir o login com Google. Verifique se o pop-up foi permitido.');
+      const formatted = formatFirebaseAuthError(err);
+      setAuthError(formatted.message);
+      setSuggestRedirectLogin(formatted.suggestRedirect);
     } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleGoogleRedirectSignIn = async () => {
+    setSigningIn(true);
+    setAuthError(null);
+    try {
+      await signInWithRedirect(auth, googleProvider);
+    } catch (err) {
+      console.error('Redirect sign-in start error:', err);
+      const formatted = formatFirebaseAuthError(err);
+      setAuthError(formatted.message);
       setSigningIn(false);
     }
   };
@@ -486,8 +574,18 @@ export default function App() {
               </button>
 
               {authError && (
-                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
-                  {authError}
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 space-y-2">
+                  <p>{authError}</p>
+                  {suggestRedirectLogin && (
+                    <button
+                      type="button"
+                      disabled={signingIn}
+                      onClick={handleGoogleRedirectSignIn}
+                      className="inline-flex items-center justify-center rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-semibold text-red-800 hover:bg-red-100 disabled:opacity-60 transition-colors"
+                    >
+                      Entrar na mesma aba (sem pop-up)
+                    </button>
+                  )}
                 </div>
               )}
 
