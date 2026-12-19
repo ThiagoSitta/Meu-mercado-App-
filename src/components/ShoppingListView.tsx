@@ -10,6 +10,7 @@ import {
   Package,
   Pencil,
   Plus,
+  Scale,
   Search,
   ShoppingBasket,
   Sparkles,
@@ -29,7 +30,9 @@ import {
   formatBRL,
   formatDateBR,
   formatQty,
+  formatWeightKg,
   getProductMatchKey,
+  isWeightUnit,
   normalizeEan,
   normalizeProductKey,
   roundMoney,
@@ -209,14 +212,31 @@ export const ShoppingListView: React.FC<Props> = ({
 
   const liveTotals = useMemo(() => {
     const totalAmount = roundMoney(items.reduce((acc, i) => acc + i.totalPrice, 0));
-    const totalQuantity = roundQty(items.reduce((acc, i) => acc + i.quantity, 0));
+    let countableUnits = 0;
+    let weightKg = 0;
+    let weightItemCount = 0;
+
+    for (const item of items) {
+      if (item.unit === 'kg') {
+        weightKg += item.quantity;
+        weightItemCount += 1;
+      } else if (item.unit === 'g') {
+        weightKg += item.quantity / 1000;
+        weightItemCount += 1;
+      } else {
+        countableUnits += item.quantity;
+      }
+    }
+
     const checkedCount = items.filter((i) => i.checked).length;
     const checkedAmount = roundMoney(
       items.filter((i) => i.checked).reduce((acc, i) => acc + i.totalPrice, 0),
     );
     return {
       itemCount: items.length,
-      totalQuantity: items.length === 0 ? 0 : totalQuantity,
+      countableUnits: roundQty(countableUnits),
+      weightKg: roundQty(weightKg),
+      weightItemCount,
       totalAmount,
       checkedCount,
       checkedAmount,
@@ -628,7 +648,7 @@ export const ShoppingListView: React.FC<Props> = ({
         )}
 
         {/* List selector items */}
-        <div className="rounded-2xl bg-white border border-slate-200 divide-y divide-slate-100 overflow-hidden">
+        <div className="rounded-2xl bg-white/90 backdrop-blur-[2px] border border-slate-200 divide-y divide-slate-100 overflow-hidden">
           {filteredLists.map((list) => {
             const isSelected = selectedList?.id === list.id;
             return (
@@ -669,7 +689,7 @@ export const ShoppingListView: React.FC<Props> = ({
       {/* Right column: Selected list details, totals & items */}
       <section className="lg:col-span-8 space-y-5">
         {selectedList && (
-          <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
+          <div className="rounded-2xl bg-white/92 backdrop-blur-[2px] border border-slate-200 overflow-hidden">
             {/* List header & KPI summary */}
             <div className="p-5 sm:p-6 border-b border-slate-100">
               <div className="flex flex-wrap items-start justify-between gap-4">
@@ -733,9 +753,35 @@ export const ShoppingListView: React.FC<Props> = ({
                   </div>
                 </div>
                 <div>
-                  <div className="text-xs text-slate-500">Quantidade total</div>
+                  <div className="text-xs text-slate-500">
+                    {liveTotals.weightItemCount > 0 && liveTotals.countableUnits > 0
+                      ? 'Unidades e peso'
+                      : liveTotals.weightItemCount > 0
+                        ? 'Peso total'
+                        : 'Unidades'}
+                  </div>
                   <div className="mt-1 text-lg font-semibold font-mono tabular-nums text-slate-900">
-                    {formatQty(liveTotals.totalQuantity)}
+                    {liveTotals.countableUnits > 0 ? (
+                      <>
+                        {formatQty(liveTotals.countableUnits, 'un')}
+                        {liveTotals.weightItemCount > 0 && (
+                          <span className="block text-xs font-normal text-amber-800">
+                            + {formatWeightKg(liveTotals.weightKg)} ({liveTotals.weightItemCount}{' '}
+                            {liveTotals.weightItemCount === 1 ? 'item por peso' : 'itens por peso'})
+                          </span>
+                        )}
+                      </>
+                    ) : liveTotals.weightItemCount > 0 ? (
+                      <>
+                        {formatWeightKg(liveTotals.weightKg)}
+                        <span className="block text-xs font-normal text-amber-800">
+                          {liveTotals.weightItemCount}{' '}
+                          {liveTotals.weightItemCount === 1 ? 'item por peso' : 'itens por peso'}
+                        </span>
+                      </>
+                    ) : (
+                      '0 un'
+                    )}
                   </div>
                 </div>
                 <div>
@@ -950,7 +996,7 @@ export const ShoppingListView: React.FC<Props> = ({
 
                       <div className="col-span-4 sm:col-span-2">
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Qtd
+                          {isWeightUnit(unit) ? `Peso (${unit})` : 'Qtd'}
                         </label>
                         <input
                           type="number"
@@ -958,6 +1004,7 @@ export const ShoppingListView: React.FC<Props> = ({
                           min="0.001"
                           value={quantity}
                           onChange={(e) => setQuantity(e.target.value)}
+                          placeholder={isWeightUnit(unit) ? '0,500' : '1'}
                           className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-white px-2.5 text-sm text-right font-mono tabular-nums text-slate-900 focus:border-emerald-500 focus:outline-none"
                         />
                       </div>
@@ -969,7 +1016,11 @@ export const ShoppingListView: React.FC<Props> = ({
                         <select
                           value={unit}
                           onChange={(e) => setUnit(e.target.value as ItemUnit)}
-                          className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-white px-1.5 text-xs font-medium text-slate-700 focus:border-emerald-500 focus:outline-none"
+                          className={`w-full min-h-[44px] rounded-xl border px-1.5 text-xs font-medium focus:border-emerald-500 focus:outline-none ${
+                            isWeightUnit(unit)
+                              ? 'border-amber-300 bg-amber-50/70 text-amber-900'
+                              : 'border-slate-200 bg-white text-slate-700'
+                          }`}
                         >
                           {ALLOWED_UNITS.map((u) => (
                             <option key={u} value={u}>
@@ -981,7 +1032,7 @@ export const ShoppingListView: React.FC<Props> = ({
 
                       <div className="col-span-5 sm:col-span-2">
                         <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Valor unit. (R$)
+                          {isWeightUnit(unit) ? `Preço / ${unit} (R$)` : 'Valor unit. (R$)'}
                         </label>
                         <input
                           type="number"
@@ -1117,45 +1168,112 @@ export const ShoppingListView: React.FC<Props> = ({
                   const displayPhoto = item.photoThumb || matchedCatalog?.photoThumb || '';
                   const displayEan = item.ean || matchedCatalog?.ean || '';
 
+                  const itemByWeight = isWeightUnit(item.unit);
+
                   if (isEditing) {
+                    const editingByWeight = isWeightUnit(editUnit);
+                    const editSubtotal = roundMoney(
+                      (Number.parseFloat(editQty.replace(',', '.')) || 0) *
+                        (Number.parseFloat(editPrice.replace(',', '.')) || 0),
+                    );
                     return (
-                      <div key={item.id} className="p-4 bg-emerald-50/40 space-y-3">
-                        <div className="grid grid-cols-12 gap-2 items-center">
-                          <input
-                            type="text"
-                            maxLength={120}
-                            value={editDesc}
-                            onChange={(e) => setEditDesc(e.target.value)}
-                            className="col-span-12 sm:col-span-5 min-h-[40px] rounded-lg border border-slate-200 bg-white px-2.5 text-sm"
-                          />
-                          <input
-                            type="number"
-                            step="0.001"
-                            min="0.001"
-                            value={editQty}
-                            onChange={(e) => setEditQty(e.target.value)}
-                            className="col-span-4 sm:col-span-2 min-h-[40px] rounded-lg border border-slate-200 bg-white px-2 text-sm text-right font-mono tabular-nums"
-                          />
-                          <select
-                            value={editUnit}
-                            onChange={(e) => setEditUnit(e.target.value as ItemUnit)}
-                            className="col-span-3 sm:col-span-2 min-h-[40px] rounded-lg border border-slate-200 bg-white px-1.5 text-xs"
-                          >
-                            {ALLOWED_UNITS.map((u) => (
-                              <option key={u} value={u}>
-                                {u}
-                              </option>
-                            ))}
-                          </select>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="0"
-                            value={editPrice}
-                            onChange={(e) => setEditPrice(e.target.value)}
-                            className="col-span-5 sm:col-span-3 min-h-[40px] rounded-lg border border-slate-200 bg-white px-2 text-sm text-right font-mono tabular-nums"
-                          />
+                      <div key={item.id} className="p-4 bg-emerald-50/50 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-slate-600">
+                            Tipo de cobrança do item:
+                          </span>
+                          <div className="inline-flex items-center gap-1 p-0.5 bg-slate-200/80 rounded-lg">
+                            <button
+                              type="button"
+                              onClick={() => setEditUnit('un')}
+                              className={`min-h-[30px] px-2.5 rounded-md text-xs font-medium transition-colors ${
+                                !editingByWeight
+                                  ? 'bg-white text-slate-900 shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              Por unidade (un)
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditUnit('kg')}
+                              className={`min-h-[30px] inline-flex items-center gap-1 px-2.5 rounded-md text-xs font-medium transition-colors ${
+                                editingByWeight
+                                  ? 'bg-amber-50 text-amber-900 shadow-xs'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              <Scale className="w-3.5 h-3.5 text-amber-600" />
+                              Por peso (kg)
+                            </button>
+                          </div>
                         </div>
+
+                        <div className="grid grid-cols-12 gap-2 items-end">
+                          <div className="col-span-12 sm:col-span-5">
+                            <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                              Descrição
+                            </label>
+                            <input
+                              type="text"
+                              maxLength={120}
+                              value={editDesc}
+                              onChange={(e) => setEditDesc(e.target.value)}
+                              className="w-full min-h-[40px] rounded-lg border border-slate-200 bg-white px-2.5 text-sm"
+                            />
+                          </div>
+                          <div className="col-span-4 sm:col-span-2">
+                            <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                              {editingByWeight ? `Peso (${editUnit})` : 'Qtd'}
+                            </label>
+                            <input
+                              type="number"
+                              step="0.001"
+                              min="0.001"
+                              value={editQty}
+                              onChange={(e) => setEditQty(e.target.value)}
+                              className="w-full min-h-[40px] rounded-lg border border-slate-200 bg-white px-2 text-sm text-right font-mono tabular-nums"
+                            />
+                          </div>
+                          <div className="col-span-3 sm:col-span-2">
+                            <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                              Unidade
+                            </label>
+                            <select
+                              value={editUnit}
+                              onChange={(e) => setEditUnit(e.target.value as ItemUnit)}
+                              className={`w-full min-h-[40px] rounded-lg border px-1.5 text-xs font-medium ${
+                                editingByWeight
+                                  ? 'border-amber-300 bg-amber-50/70 text-amber-900'
+                                  : 'border-slate-200 bg-white text-slate-800'
+                              }`}
+                            >
+                              {ALLOWED_UNITS.map((u) => (
+                                <option key={u} value={u}>
+                                  {u === 'kg'
+                                    ? 'kg (peso)'
+                                    : u === 'g'
+                                      ? 'g (peso)'
+                                      : u}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div className="col-span-5 sm:col-span-3">
+                            <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                              {editingByWeight ? `Preço / ${editUnit} (R$)` : 'Valor unit. (R$)'}
+                            </label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              value={editPrice}
+                              onChange={(e) => setEditPrice(e.target.value)}
+                              className="w-full min-h-[40px] rounded-lg border border-slate-200 bg-white px-2 text-sm text-right font-mono tabular-nums"
+                            />
+                          </div>
+                        </div>
+
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
                             <div className="relative w-48">
@@ -1195,6 +1313,12 @@ export const ShoppingListView: React.FC<Props> = ({
                                 Remover foto
                               </button>
                             )}
+                            <span className="text-xs text-slate-500">
+                              Total:{' '}
+                              <strong className="font-mono tabular-nums text-slate-900">
+                                {formatBRL(editSubtotal)}
+                              </strong>
+                            </span>
                           </div>
                           <div className="flex items-center gap-2">
                             <button
@@ -1227,7 +1351,7 @@ export const ShoppingListView: React.FC<Props> = ({
                     <div
                       key={item.id}
                       className={`px-4 sm:px-5 py-3 flex items-center gap-3 transition-colors ${
-                        item.checked ? 'bg-slate-50/70' : 'bg-white hover:bg-slate-50/40'
+                        item.checked ? 'bg-slate-50/70' : 'bg-white/80 hover:bg-slate-50/50'
                       }`}
                     >
                       {/* Check toggle */}
@@ -1266,25 +1390,21 @@ export const ShoppingListView: React.FC<Props> = ({
                         </button>
                       ) : (
                         <label
-                          className={`w-10 h-10 rounded-lg border border-dashed border-slate-200 flex items-center justify-center text-slate-400 shrink-0 ${
-                            isActiveList ? 'cursor-pointer hover:border-emerald-400 hover:text-emerald-600' : ''
-                          }`}
-                          title={isActiveList ? 'Adicionar foto miniatura' : 'Sem foto'}
+                          className="w-10 h-10 rounded-lg border border-dashed border-slate-200 flex items-center justify-center text-slate-400 shrink-0 cursor-pointer hover:border-emerald-400 hover:text-emerald-600"
+                          title="Adicionar foto miniatura"
                         >
                           <ImageIcon className="w-4 h-4" />
-                          {isActiveList && (
-                            <input
-                              type="file"
-                              accept="image/*"
-                              capture="environment"
-                              onChange={(e) => handleQuickItemPhoto(item, e)}
-                              className="hidden"
-                            />
-                          )}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            capture="environment"
+                            onChange={(e) => handleQuickItemPhoto(item, e)}
+                            className="hidden"
+                          />
                         </label>
                       )}
 
-                      {/* Description & unit details */}
+                      {/* Description & unit/weight details */}
                       <div className="min-w-0 flex-1">
                         <div
                           className={`text-sm font-medium truncate ${
@@ -1294,12 +1414,19 @@ export const ShoppingListView: React.FC<Props> = ({
                           {item.description}
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-slate-500">
-                          <span className="font-mono tabular-nums text-slate-700">
-                            {formatQty(item.quantity, item.unit)}
-                          </span>
+                          {itemByWeight ? (
+                            <span className="inline-flex items-center gap-1 font-mono tabular-nums text-amber-900 font-medium">
+                              <Scale className="w-3 h-3 text-amber-600 shrink-0" />
+                              Peso: {formatQty(item.quantity, item.unit)}
+                            </span>
+                          ) : (
+                            <span className="font-mono tabular-nums text-slate-700">
+                              {formatQty(item.quantity, item.unit)}
+                            </span>
+                          )}
                           <span aria-hidden="true">×</span>
                           <span className="font-mono tabular-nums">
-                            {formatBRL(item.unitPrice)}
+                            {formatBRL(item.unitPrice)}/{item.unit}
                           </span>
                           {displayEan && (
                             <>
@@ -1323,25 +1450,24 @@ export const ShoppingListView: React.FC<Props> = ({
                           </div>
                         </div>
 
+                        <button
+                          type="button"
+                          onClick={() => startEditItem(item)}
+                          title="Editar item, unidade (kg/un), preço, EAN ou foto"
+                          aria-label="Editar item"
+                          className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-100"
+                        >
+                          <Pencil className="w-4 h-4" />
+                        </button>
                         {isActiveList && (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => startEditItem(item)}
-                              aria-label="Editar item"
-                              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-100"
-                            >
-                              <Pencil className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onDeleteItem(item.id)}
-                              aria-label="Excluir item"
-                              className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteItem(item.id)}
+                            aria-label="Excluir item"
+                            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         )}
                       </div>
                     </div>

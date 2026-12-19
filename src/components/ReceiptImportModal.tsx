@@ -7,6 +7,7 @@ import {
   FileText,
   Loader2,
   Plus,
+  Scale,
   Store,
   Trash2,
   Upload,
@@ -24,6 +25,7 @@ import { ALLOWED_UNITS } from '../types';
 import {
   cnpjDigits,
   formatBRL,
+  isWeightUnit,
   normalizeEan,
   normalizeSupermarketName,
   normalizeUnit,
@@ -172,14 +174,21 @@ export const ReceiptImportModal: React.FC<Props> = ({
         if (!response.ok) {
           throw new Error(data.error || 'Não foi possível ler este cupom.');
         }
-        const extracted: DraftReceiptItem[] = (data.items || []).map((item, idx) => ({
-          tempId: `pdf_${idx}_${Date.now()}`,
-          description: item.description,
-          ean: normalizeEan(item.ean),
-          quantity: roundQty(item.quantity),
-          unit: normalizeUnit(item.unit),
-          unitPrice: roundMoney(item.unitPrice),
-        }));
+        const extracted: DraftReceiptItem[] = (data.items || []).map((item, idx) => {
+          const quantity = roundQty(item.quantity);
+          let unit = normalizeUnit(item.unit);
+          if (unit === 'un' && !Number.isInteger(quantity) && quantity < 50) {
+            unit = 'kg';
+          }
+          return {
+            tempId: `pdf_${idx}_${Date.now()}`,
+            description: item.description,
+            ean: normalizeEan(item.ean),
+            quantity,
+            unit,
+            unitPrice: roundMoney(item.unitPrice),
+          };
+        });
         if (extracted.length === 0) {
           throw new Error('Nenhum item foi reconhecido neste arquivo. Tente uma imagem ou PDF mais nítido.');
         }
@@ -547,6 +556,7 @@ export const ReceiptImportModal: React.FC<Props> = ({
                 <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 overflow-hidden">
                   {items.map((row) => {
                     const rowSubtotal = roundMoney(row.quantity * row.unitPrice);
+                    const byWeight = isWeightUnit(row.unit);
                     return (
                       <div key={row.tempId} className="p-2.5 bg-white space-y-2">
                         <div className="grid grid-cols-12 gap-2 items-center">
@@ -568,7 +578,8 @@ export const ReceiptImportModal: React.FC<Props> = ({
                                 quantity: Number.parseFloat(e.target.value) || 0,
                               })
                             }
-                            aria-label="Quantidade"
+                            aria-label={byWeight ? `Peso (${row.unit})` : 'Quantidade'}
+                            title={byWeight ? `Peso em ${row.unit}` : 'Quantidade'}
                             className="col-span-3 sm:col-span-2 min-h-[38px] rounded-lg border border-slate-200 px-2 text-sm text-right font-mono tabular-nums text-slate-900 focus:border-emerald-500 focus:outline-none"
                           />
                           <select
@@ -576,8 +587,12 @@ export const ReceiptImportModal: React.FC<Props> = ({
                             onChange={(e) =>
                               updateRow(row.tempId, { unit: e.target.value as ItemUnit })
                             }
-                            aria-label="Unidade"
-                            className="col-span-3 sm:col-span-1 min-h-[38px] rounded-lg border border-slate-200 px-1 text-xs text-slate-700 focus:border-emerald-500 focus:outline-none"
+                            aria-label="Unidade ou peso"
+                            className={`col-span-3 sm:col-span-1 min-h-[38px] rounded-lg border px-1 text-xs font-medium focus:border-emerald-500 focus:outline-none ${
+                              byWeight
+                                ? 'border-amber-300 bg-amber-50/70 text-amber-900'
+                                : 'border-slate-200 bg-white text-slate-700'
+                            }`}
                           >
                             {ALLOWED_UNITS.map((u) => (
                               <option key={u} value={u}>
@@ -595,7 +610,8 @@ export const ReceiptImportModal: React.FC<Props> = ({
                                 unitPrice: Number.parseFloat(e.target.value) || 0,
                               })
                             }
-                            aria-label="Valor unitário"
+                            aria-label={byWeight ? `Preço por ${row.unit}` : 'Valor unitário'}
+                            title={byWeight ? `Preço por ${row.unit} (R$)` : 'Valor unitário (R$)'}
                             className="col-span-4 sm:col-span-2 min-h-[38px] rounded-lg border border-slate-200 px-2 text-sm text-right font-mono tabular-nums text-slate-900 focus:border-emerald-500 focus:outline-none"
                           />
                           <div className="col-span-2 sm:col-span-2 flex items-center justify-end gap-1.5">
@@ -613,7 +629,7 @@ export const ReceiptImportModal: React.FC<Props> = ({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <div className="relative flex-1 max-w-xs">
                             <Barcode className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                             <input
@@ -627,6 +643,12 @@ export const ReceiptImportModal: React.FC<Props> = ({
                               className="w-full min-h-[32px] rounded-lg border border-slate-200/80 bg-slate-50/70 pl-8 pr-2.5 text-xs font-mono tabular-nums text-slate-700 placeholder:text-slate-400 focus:bg-white focus:border-emerald-500 focus:outline-none"
                             />
                           </div>
+                          {byWeight && (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800">
+                              <Scale className="w-3.5 h-3.5 text-amber-600" />
+                              Por peso ({formatBRL(row.unitPrice)}/{row.unit})
+                            </span>
+                          )}
                           <span className="sm:hidden text-xs font-mono tabular-nums font-medium text-slate-700 ml-auto">
                             {formatBRL(rowSubtotal)}
                           </span>

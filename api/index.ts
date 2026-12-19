@@ -85,11 +85,16 @@ function sanitizeItems(rawItems: unknown): ParsedReceiptItem[] {
       ? Math.round(unitPriceNum * 100) / 100
       : 0;
     const ean = sanitizeEan(item.ean);
+    let unit = normalizeUnit(item.unit);
+    // In Brazilian grocery receipts, fractional quantities (e.g. 0.485, 1.235) are weighed items (kg)
+    if (unit === 'un' && !Number.isInteger(quantity) && quantity < 50) {
+      unit = 'kg';
+    }
     cleaned.push({
       description,
       ean,
       quantity,
-      unit: normalizeUnit(item.unit),
+      unit,
       unitPrice,
     });
     if (cleaned.length >= 250) break;
@@ -185,8 +190,9 @@ export function createApiApp(): express.Express {
           'Você é um especialista em leitura de cupons fiscais brasileiros (NFC-e, SAT, NF-e e notas de supermercado). ' +
           'Extraia os dados do supermercado: nome fantasia (supermarket), razão social (supermarketLegalName), CNPJ (supermarketCnpj), endereço com número e bairro (supermarketAddress), cidade/UF (supermarketCity) e a data da compra (YYYY-MM-DD). ' +
           'Se algum dado cadastral do mercado não estiver visível, retorne string vazia "". ' +
-          'Extraia TODOS os itens comprados com descrição clara, código EAN/código de barras do fabricante quando presente no cupom (ean, ou "" se ausente — ignore "SEM GTIN" ou códigos internos curtos de 1 a 3 dígitos), quantidade, unidade (un, kg, g, L, ml, pct, cx) e valor unitário em reais (número decimal). ' +
-          'Se o cupom mostrar apenas o valor total da linha e quantidade, calcule unitPrice = valorTotal / quantidade. ' +
+          'Extraia TODOS os itens comprados com descrição clara, código EAN/código de barras do fabricante quando presente no cupom (ean, ou "" se ausente — ignore "SEM GTIN" ou códigos internos curtos de 1 a 3 dígitos), quantidade ou peso (quantity), unidade (un, kg, g, L, ml, pct, cx) e valor unitário em reais (unitPrice). ' +
+          'ATENÇÃO ESPECIAL PARA ITENS POR PESO (hortifruti, frutas, verduras, legumes, carnes, açougue, frios, queijos, padaria/peixaria): sempre que a nota mostrar unidade KG/GR/G ou quantidade fracionada com 3 casas decimais (ex.: 0,485 KG x R$ 8,99 ou 1,230 x R$ 39,90), marque unit como "kg", quantity como o peso em quilogramas (ex.: 0.485) e unitPrice como o preço por quilo (ex.: 8.99), NUNCA o valor total da linha. ' +
+          'Se o cupom mostrar apenas o valor total da linha e quantidade/peso, calcule unitPrice = valorTotal / quantity. ' +
           'Retorne apenas JSON válido.',
         input: [
           {

@@ -7,7 +7,7 @@ export const MarketBackdrop: React.FC = () => {
   return (
     <div
       aria-hidden="true"
-      className="fixed inset-0 z-0 pointer-events-none select-none overflow-hidden bg-gradient-to-br from-emerald-50/70 via-slate-50 to-amber-50/40"
+      className="fixed inset-0 z-0 pointer-events-none select-none overflow-hidden bg-gradient-to-br from-emerald-50 via-slate-50 to-amber-50/60"
     >
       {!imgFailed && (
         <img
@@ -15,10 +15,10 @@ export const MarketBackdrop: React.FC = () => {
           alt=""
           referrerPolicy="no-referrer"
           onError={() => setImgFailed(true)}
-          className="w-full h-full object-cover object-center opacity-[0.18] saturate-[0.9] scale-[1.01]"
+          className="w-full h-full object-cover object-center opacity-[0.42] saturate-[1.08] scale-[1.01]"
         />
       )}
-      <div className="absolute inset-0 bg-gradient-to-b from-slate-50/75 via-slate-50/60 to-slate-50/85" />
+      <div className="absolute inset-0 bg-gradient-to-b from-white/55 via-slate-50/35 to-emerald-50/55" />
     </div>
   );
 };

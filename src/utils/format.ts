@@ -9,14 +9,32 @@ export function formatBRL(value: number): string {
   }).format(safe);
 }
 
+export function isWeightUnit(unit: string | undefined): boolean {
+  return unit === 'kg' || unit === 'g';
+}
+
+export function formatWeightKg(kg: number): string {
+  const safe = Number.isFinite(kg) && kg > 0 ? kg : 0;
+  return `${new Intl.NumberFormat('pt-BR', {
+    minimumFractionDigits: 3,
+    maximumFractionDigits: 3,
+  }).format(safe)} kg`;
+}
+
 export function formatQty(qty: number, unit?: string): string {
   const safe = Number.isFinite(qty) ? qty : 0;
-  const formatted = Number.isInteger(safe)
-    ? String(safe)
-    : new Intl.NumberFormat('pt-BR', {
-        minimumFractionDigits: 1,
-        maximumFractionDigits: 3,
-      }).format(safe);
+  const formatted =
+    unit === 'kg'
+      ? new Intl.NumberFormat('pt-BR', {
+          minimumFractionDigits: 3,
+          maximumFractionDigits: 3,
+        }).format(safe)
+      : Number.isInteger(safe)
+        ? String(safe)
+        : new Intl.NumberFormat('pt-BR', {
+            minimumFractionDigits: 1,
+            maximumFractionDigits: 3,
+          }).format(safe);
   return unit ? `${formatted} ${unit}` : formatted;
 }
 
