@@ -358,7 +358,7 @@ export const DashboardView: React.FC<Props> = ({
 
       {/* Gentle prompt when fewer than 4 purchases exist */}
       {lists.length < 4 && (
-        <div className="rounded-2xl bg-white border border-slate-200 px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <p className="text-sm text-slate-600">
             Você tem <strong className="text-slate-900">{lists.length}</strong>{' '}
             {lists.length === 1 ? 'compra registrada' : 'compras registradas'}. Para o comparativo completo de no mínimo 4 compras, importe mais cupons ou carregue o conjunto de exemplo.
@@ -376,7 +376,7 @@ export const DashboardView: React.FC<Props> = ({
       )}
 
       {/* Clean KPI strip */}
-      <div className="rounded-2xl bg-white border border-slate-200 p-5 sm:p-6 grid grid-cols-2 lg:grid-cols-4 gap-6">
+      <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs p-5 sm:p-6 grid grid-cols-2 lg:grid-cols-4 gap-6">
         <div>
           <div className="text-xs text-slate-500">
             Total ({kpis.count} {kpis.count === 1 ? 'compra' : 'compras'})
@@ -441,7 +441,7 @@ export const DashboardView: React.FC<Props> = ({
 
       {/* Charts row: Last 4+ purchases bar chart + Supermarket average breakdown */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-8 rounded-2xl bg-white border border-slate-200 p-5 sm:p-6">
+        <div className="lg:col-span-8 rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs p-5 sm:p-6">
           <div className="flex items-center justify-between gap-2 mb-4">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
@@ -488,7 +488,7 @@ export const DashboardView: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="lg:col-span-4 rounded-2xl bg-white border border-slate-200 p-5 sm:p-6">
+        <div className="lg:col-span-4 rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs p-5 sm:p-6">
           <h3 className="text-sm font-semibold text-slate-900">Média por supermercado</h3>
           <p className="text-xs text-slate-500 mt-0.5 mb-4">
             Ordenado do menor gasto médio para o maior
@@ -518,7 +518,7 @@ export const DashboardView: React.FC<Props> = ({
       </div>
 
       {/* Matching Products Price Variation Table */}
-      <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
+      <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs overflow-hidden">
         <div className="p-5 sm:p-6 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
             <h3 className="text-base font-semibold text-slate-900">

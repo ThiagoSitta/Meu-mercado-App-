@@ -255,7 +255,7 @@ export const VoiceIntegrationView: React.FC<Props> = ({
       </div>
 
       {/* Direct Voice Capture Card */}
-      <div className="rounded-2xl bg-white border border-slate-200 p-5 sm:p-6 space-y-5">
+      <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs p-5 sm:p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h3 className="text-base font-semibold text-slate-900">
@@ -353,7 +353,7 @@ export const VoiceIntegrationView: React.FC<Props> = ({
       </div>
 
       {/* Google Home & Alexa Webhook Integration Card */}
-      <div className="rounded-2xl bg-white border border-slate-200 p-5 sm:p-6 space-y-5">
+      <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs p-5 sm:p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-semibold text-slate-900">

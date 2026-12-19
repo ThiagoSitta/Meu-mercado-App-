@@ -237,7 +237,7 @@ export const SupermarketsView: React.FC<Props> = ({
       </div>
 
       {/* Directory Container */}
-      <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
+      <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs overflow-hidden">
         {supermarkets.length > 0 && (
           <div className="p-4 sm:p-5 border-b border-slate-100">
             <div className="relative max-w-md">

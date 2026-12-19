@@ -15,10 +15,10 @@ export const MarketBackdrop: React.FC = () => {
           alt=""
           referrerPolicy="no-referrer"
           onError={() => setImgFailed(true)}
-          className="w-full h-full object-cover object-center opacity-[0.42] saturate-[1.08] scale-[1.01]"
+          className="w-full h-full object-cover object-center opacity-[0.52] saturate-[1.08] scale-[1.01]"
         />
       )}
-      <div className="absolute inset-0 bg-gradient-to-b from-white/55 via-slate-50/35 to-emerald-50/55" />
+      <div className="absolute inset-0 bg-gradient-to-b from-white/45 via-white/25 to-emerald-50/45" />
     </div>
   );
 };

@@ -108,6 +108,196 @@ function sanitizeIsoDate(raw: unknown): string {
   return new Date().toISOString().slice(0, 10);
 }
 
+const PT_BR_RECEIPT_EXPANSIONS: Array<[RegExp, string]> = [
+  [/\bREFRIG?\.?\b/gi, 'refrigerante'],
+  [/\bBISC\.?\b/gi, 'biscoito'],
+  [/\bDETERG\.?\b/gi, 'detergente'],
+  [/\bDESINF\.?\b/gi, 'desinfetante'],
+  [/\bAMAC\.?\b/gi, 'amaciante'],
+  [/\bSAB\.?\s+LIQ\b/gi, 'sabonete liquido'],
+  [/\bSAB\.?\s+PO\b/gi, 'sabao em po'],
+  [/\bMAC\.?\b/gi, 'macarrao'],
+  [/\bACUC\.?\b/gi, 'acucar'],
+  [/\bCR\.?\s+LEITE\b/gi, 'creme de leite'],
+  [/\bLEITE\s+COND\.?\b/gi, 'leite condensado'],
+  [/\bLEITE\s+INT\.?\b/gi, 'leite integral'],
+  [/\bLEITE\s+DESN\.?\b/gi, 'leite desnatado'],
+  [/\bEXT\.?\s+TOM\.?\b/gi, 'extrato de tomate'],
+  [/\bMOLHO\s+TOM\.?\b/gi, 'molho de tomate'],
+  [/\bQJ\.?\s+MUSS\.?\b/gi, 'queijo mussarela'],
+  [/\bQUEIJO\s+MUSS\.?\b/gi, 'queijo mussarela'],
+  [/\bCERV\.?\b/gi, 'cerveja'],
+  [/\bIOG\.?\b/gi, 'iogurte'],
+  [/\bCHOC\.?\b/gi, 'chocolate'],
+  [/\bACHOC\.?\b/gi, 'achocolatado'],
+  [/\bMARG\.?\b/gi, 'margarina'],
+  [/\bMANT\.?\b/gi, 'manteiga'],
+  [/\bLING\.?\b/gi, 'linguica'],
+  [/\bPAPEL\s+HIG\.?\b/gi, 'papel higienico'],
+  [/\bOL\.?\s+SOJA\b/gi, 'oleo de soja'],
+  [/\bAZ\.?\s+OLIVA\b/gi, 'azeite de oliva'],
+  [/\bFAR\.?\s+TRIGO\b/gi, 'farinha de trigo'],
+  [/\bREQ\.?\b/gi, 'requeijao'],
+  [/\bPRES\.?\b/gi, 'presunto'],
+  [/\bSALS\.?\b/gi, 'salsicha'],
+  [/\bSABON\.?\b/gi, 'sabonete'],
+];
+
+function cleanProductSearchTerm(description: string): string {
+  let text = description
+    .replace(/\s+/g, ' ')
+    .trim();
+  for (const [pattern, replacement] of PT_BR_RECEIPT_EXPANSIONS) {
+    text = text.replace(pattern, replacement);
+  }
+  return text
+    .replace(/\b(\d+(?:[.,]\d+)?\s*(?:kg|g|gr|ml|l|lt|un|und|pct|cx|tp|pet|lata|gf))\b/gi, ' ')
+    .replace(/[^a-zA-ZÀ-ÿ0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
+
+async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 4500): Promise<T | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'MeuAppMercado/1.0 (+https://meu-mercado-app-five.vercel.app)',
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function pickSafeImageUrl(candidates: Array<unknown>): string | null {
+  for (const c of candidates) {
+    if (typeof c !== 'string') continue;
+    const trimmed = c.trim();
+    if (
+      trimmed.startsWith('https://') &&
+      trimmed.length <= 1000 &&
+      !/\.svg(\?|$)/i.test(trimmed)
+    ) {
+      return trimmed;
+    }
+  }
+  return null;
+}
+
+interface OffProductPayload {
+  status?: number;
+  product?: {
+    product_name?: string;
+    brands?: string;
+    image_front_small_url?: string;
+    image_small_url?: string;
+    image_front_thumb_url?: string;
+    image_url?: string;
+  };
+}
+
+interface OffSearchPayload {
+  products?: Array<{
+    product_name?: string;
+    brands?: string;
+    image_front_small_url?: string;
+    image_small_url?: string;
+    image_front_thumb_url?: string;
+  }>;
+}
+
+interface WikiSearchPayload {
+  query?: {
+    pages?: Record<
+      string,
+      {
+        index?: number;
+        title?: string;
+        thumbnail?: { source?: string };
+      }
+    >;
+  };
+}
+
+async function lookupProductPhoto(input: {
+  description: string;
+  ean?: string;
+}): Promise<{ photoUrl: string | null; brand: string; source: string | null }> {
+  const cleanEan = sanitizeEan(input.ean);
+
+  // 1. Exact EAN lookup across Open Food Facts, Open Products Facts, and Open Beauty Facts
+  if (/^\d{8,14}$/.test(cleanEan)) {
+    const eanSources: Array<{ host: string; source: string }> = [
+      { host: 'world.openfoodfacts.org', source: 'openfoodfacts_ean' },
+      { host: 'world.openproductsfacts.org', source: 'openproducts_ean' },
+      { host: 'world.openbeautyfacts.org', source: 'openbeauty_ean' },
+    ];
+    for (const entry of eanSources) {
+      const url = `https://${entry.host}/api/v2/product/${cleanEan}.json?fields=product_name,brands,image_front_small_url,image_small_url,image_front_thumb_url,image_url`;
+      const data = await fetchJsonWithTimeout<OffProductPayload>(url, 4000);
+      const p = data?.product;
+      const photoUrl = pickSafeImageUrl([
+        p?.image_front_small_url,
+        p?.image_small_url,
+        p?.image_front_thumb_url,
+        p?.image_url,
+      ]);
+      if (photoUrl) {
+        const brand = String(p?.brands ?? '').split(',')[0]?.trim().slice(0, 80) || '';
+        return { photoUrl, brand, source: entry.source };
+      }
+    }
+  }
+
+  // 2. Description search on Open Food Facts Brazil
+  const searchQuery = cleanProductSearchTerm(input.description);
+  if (searchQuery.length >= 2) {
+    const offSearchUrl =
+      `https://br.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(searchQuery)}` +
+      '&search_simple=1&action=process&json=1&page_size=5' +
+      '&fields=product_name,brands,image_front_small_url,image_small_url,image_front_thumb_url';
+    const searchData = await fetchJsonWithTimeout<OffSearchPayload>(offSearchUrl, 4500);
+    for (const p of searchData?.products ?? []) {
+      const photoUrl = pickSafeImageUrl([
+        p.image_front_small_url,
+        p.image_small_url,
+        p.image_front_thumb_url,
+      ]);
+      if (photoUrl) {
+        const brand = String(p.brands ?? '').split(',')[0]?.trim().slice(0, 80) || '';
+        return { photoUrl, brand, source: 'openfoodfacts_search' };
+      }
+    }
+
+    // 3. Fallback to Portuguese Wikipedia thumbnails (great for fruits, vegetables, meats, staples)
+    const coreWords = searchQuery.split(' ').filter((w) => w.length >= 3).slice(0, 2).join(' ') || searchQuery;
+    const wikiUrl =
+      `https://pt.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(coreWords)}` +
+      '&gsrlimit=3&prop=pageimages&piprop=thumbnail&pithumbsize=200&format=json';
+    const wikiData = await fetchJsonWithTimeout<WikiSearchPayload>(wikiUrl, 4000);
+    const pages = Object.values(wikiData?.query?.pages ?? {}).sort(
+      (a, b) => (a.index ?? 99) - (b.index ?? 99),
+    );
+    for (const page of pages) {
+      const photoUrl = pickSafeImageUrl([page.thumbnail?.source]);
+      if (photoUrl) {
+        return { photoUrl, brand: '', source: 'wikipedia' };
+      }
+    }
+  }
+
+  return { photoUrl: null, brand: '', source: null };
+}
+
 async function parseVoicePhraseWithGemini(phrase: string): Promise<ParsedReceiptItem[]> {
   const ai = getAiClient();
   const interaction = await ai.interactions.create({
@@ -391,6 +581,27 @@ export function createApiApp(): express.Express {
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Erro no webhook de voz.';
       console.error('Voice webhook error:', err);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Automatic product photo lookup by EAN and Brazilian product description
+  app.post('/api/fetch-product-photo', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { description?: unknown; ean?: unknown };
+      const description = typeof body.description === 'string' ? body.description.trim().slice(0, 120) : '';
+      const ean = typeof body.ean === 'string' ? body.ean.trim().slice(0, 32) : '';
+
+      if (!description && !ean) {
+        res.status(400).json({ error: 'Informe a descrição ou o código EAN do produto.' });
+        return;
+      }
+
+      const result = await lookupProductPhoto({ description, ean });
+      res.json(result);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Erro ao buscar foto do produto.';
+      console.error('Product photo lookup error:', err);
       res.status(500).json({ error: message });
     }
   });

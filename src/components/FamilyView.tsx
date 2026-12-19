@@ -129,7 +129,7 @@ export const FamilyView: React.FC<Props> = ({
       </div>
 
       {/* Current Household & Members */}
-      <div className="rounded-2xl bg-white border border-slate-200 p-5 sm:p-6 space-y-5">
+      <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs p-5 sm:p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           {editingName ? (
             <form onSubmit={handleSaveName} className="flex items-center gap-2 flex-1 max-w-md">
@@ -301,7 +301,7 @@ export const FamilyView: React.FC<Props> = ({
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <form
           onSubmit={handleJoinSubmit}
-          className="rounded-2xl bg-white border border-slate-200 p-5 sm:p-6 space-y-4"
+          className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs p-5 sm:p-6 space-y-4"
         >
           <div className="flex items-center gap-2 text-slate-900">
             <KeyRound className="w-4 h-4 text-emerald-600" />
@@ -342,7 +342,7 @@ export const FamilyView: React.FC<Props> = ({
         </form>
 
         {/* Android & Web App Installation Card */}
-        <div className="rounded-2xl bg-white border border-slate-200 p-5 sm:p-6 flex flex-col justify-between gap-4">
+        <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs p-5 sm:p-6 flex flex-col justify-between gap-4">
           <div className="space-y-2">
             <h3 className="text-base font-semibold text-slate-900">
               Instalar no Android e Computador

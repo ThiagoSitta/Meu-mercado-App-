@@ -40,6 +40,7 @@ import {
   todayISO,
 } from '../utils/format';
 import { compressImageToThumbnail } from '../utils/imageThumb';
+import { fetchProductPhotoFromWeb } from '../utils/productPhoto';
 
 interface Props {
   lists: ShoppingList[];
@@ -148,6 +149,16 @@ export const ShoppingListView: React.FC<Props> = ({
   const [confirmFinalize, setConfirmFinalize] = useState(false);
   const [confirmDeleteListId, setConfirmDeleteListId] = useState<string | null>(null);
   const [seedingDemo, setSeedingDemo] = useState(false);
+
+  // Batch internet photo fetch for current list
+  const [fetchingListPhotos, setFetchingListPhotos] = useState(false);
+  const [listPhotoProgress, setListPhotoProgress] = useState<{
+    done: number;
+    total: number;
+    found: number;
+  } | null>(null);
+  const [listPhotoNotice, setListPhotoNotice] = useState<string | null>(null);
+  const cancelListPhotosRef = useRef(false);
 
   const supermarkets = useMemo(() => {
     const set = new Set<string>();
@@ -446,10 +457,83 @@ export const ShoppingListView: React.FC<Props> = ({
     }
   };
 
+  const itemsMissingPhoto = useMemo(
+    () =>
+      items.filter((it) => {
+        const matchedCat =
+          (it.ean ? catalogLookups.byEan.get(it.ean) : undefined) ??
+          catalogLookups.byKey.get(it.normalizedKey);
+        return !(it.photoThumb || matchedCat?.photoThumb);
+      }),
+    [items, catalogLookups],
+  );
+
+  const handleFetchListPhotos = async () => {
+    const targets = itemsMissingPhoto;
+    if (targets.length === 0 || fetchingListPhotos) return;
+
+    cancelListPhotosRef.current = false;
+    setFetchingListPhotos(true);
+    setListPhotoNotice(null);
+    setListPhotoProgress({ done: 0, total: targets.length, found: 0 });
+
+    let done = 0;
+    let found = 0;
+    const CONCURRENCY = 3;
+
+    try {
+      for (let i = 0; i < targets.length; i += CONCURRENCY) {
+        if (cancelListPhotosRef.current) break;
+        const slice = targets.slice(i, i + CONCURRENCY);
+
+        await Promise.all(
+          slice.map(async (item) => {
+            if (cancelListPhotosRef.current) return;
+            try {
+              const matchedCat =
+                (item.ean ? catalogLookups.byEan.get(item.ean) : undefined) ??
+                catalogLookups.byKey.get(item.normalizedKey);
+              const lookupEan = item.ean || matchedCat?.ean || '';
+              const res = await fetchProductPhotoFromWeb({
+                description: item.description,
+                ean: lookupEan,
+              });
+              if (res.photoUrl && !cancelListPhotosRef.current) {
+                await onUpdateItem(item, {
+                  description: item.description,
+                  ean: lookupEan,
+                  quantity: item.quantity,
+                  unit: item.unit,
+                  unitPrice: item.unitPrice,
+                  photoThumb: res.photoUrl,
+                });
+                found += 1;
+              }
+            } catch (err) {
+              console.error('List item photo lookup failed:', item.description, err);
+            } finally {
+              done += 1;
+              setListPhotoProgress({ done, total: targets.length, found });
+            }
+          }),
+        );
+      }
+
+      setListPhotoNotice(
+        found > 0
+          ? `${found} de ${done} foto(s) encontrada(s) e salva(s) automaticamente.`
+          : `Nenhuma foto automática encontrada para os ${done} itens verificados.`,
+      );
+    } finally {
+      setFetchingListPhotos(false);
+      setListPhotoProgress(null);
+    }
+  };
+
   // Empty state when household has zero lists yet
   if (lists.length === 0) {
     return (
-      <div className="rounded-2xl bg-white border border-slate-200 p-8 sm:p-12 text-center max-w-2xl mx-auto">
+      <div className="rounded-2xl bg-white/84 backdrop-blur-md border border-slate-200/80 shadow-xs p-8 sm:p-12 text-center max-w-2xl mx-auto">
         <div className="mx-auto w-14 h-14 rounded-2xl bg-emerald-50 text-emerald-700 flex items-center justify-center mb-4">
           <ShoppingBasket className="w-7 h-7" />
         </div>
@@ -648,7 +732,7 @@ export const ShoppingListView: React.FC<Props> = ({
         )}
 
         {/* List selector items */}
-        <div className="rounded-2xl bg-white/90 backdrop-blur-[2px] border border-slate-200 divide-y divide-slate-100 overflow-hidden">
+        <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs divide-y divide-slate-100/90 overflow-hidden">
           {filteredLists.map((list) => {
             const isSelected = selectedList?.id === list.id;
             return (
@@ -657,7 +741,7 @@ export const ShoppingListView: React.FC<Props> = ({
                 type="button"
                 onClick={() => onSelectList(list.id)}
                 className={`w-full text-left px-4 py-3.5 transition-colors flex items-center justify-between gap-3 ${
-                  isSelected ? 'bg-emerald-50/70' : 'hover:bg-slate-50'
+                  isSelected ? 'bg-emerald-50/80' : 'hover:bg-white/60'
                 }`}
               >
                 <div className="min-w-0">
@@ -689,7 +773,7 @@ export const ShoppingListView: React.FC<Props> = ({
       {/* Right column: Selected list details, totals & items */}
       <section className="lg:col-span-8 space-y-5">
         {selectedList && (
-          <div className="rounded-2xl bg-white/92 backdrop-blur-[2px] border border-slate-200 overflow-hidden">
+          <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs overflow-hidden">
             {/* List header & KPI summary */}
             <div className="p-5 sm:p-6 border-b border-slate-100">
               <div className="flex flex-wrap items-start justify-between gap-4">
@@ -709,7 +793,25 @@ export const ShoppingListView: React.FC<Props> = ({
                   </h2>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {itemsMissingPhoto.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={fetchingListPhotos}
+                      onClick={handleFetchListPhotos}
+                      title="Buscar fotos dos produtos na internet pelo EAN e descrição"
+                      className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/90 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 whitespace-nowrap"
+                    >
+                      {fetchingListPhotos ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
+                      )}
+                      {fetchingListPhotos && listPhotoProgress
+                        ? `Fotos ${listPhotoProgress.done}/${listPhotoProgress.total}`
+                        : `Buscar fotos (${itemsMissingPhoto.length})`}
+                    </button>
+                  )}
                   {isActiveList && (
                     <>
                       <button
@@ -802,6 +904,49 @@ export const ShoppingListView: React.FC<Props> = ({
                   </div>
                 </div>
               </div>
+
+              {fetchingListPhotos && listPhotoProgress && (
+                <div className="mt-4 pt-3 border-t border-slate-100 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-xs text-emerald-900">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600" />
+                      Capturando fotos na internet ({listPhotoProgress.done}/{listPhotoProgress.total}) ·{' '}
+                      {listPhotoProgress.found} encontrada(s)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        cancelListPhotosRef.current = true;
+                      }}
+                      className="text-xs font-medium text-slate-600 hover:text-red-600 underline underline-offset-2"
+                    >
+                      Parar
+                    </button>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-emerald-100 overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-600 transition-all duration-300"
+                      style={{
+                        width: `${Math.round((listPhotoProgress.done / Math.max(1, listPhotoProgress.total)) * 100)}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {listPhotoNotice && !fetchingListPhotos && (
+                <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50/90 px-3.5 py-2 flex items-center justify-between gap-2 text-xs text-emerald-900">
+                  <span>{listPhotoNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setListPhotoNotice(null)}
+                    aria-label="Fechar aviso"
+                    className="text-emerald-700 hover:text-emerald-950"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Quick Manual Add Item Bar (only for active lists): Choose Registered Item vs Include New */}
@@ -901,6 +1046,7 @@ export const ShoppingListView: React.FC<Props> = ({
                                 <img
                                   src={cat.photoThumb}
                                   alt={cat.description}
+                                  referrerPolicy="no-referrer"
                                   className="w-9 h-9 rounded-lg object-cover border border-slate-200 shrink-0"
                                 />
                               ) : (
@@ -1064,6 +1210,7 @@ export const ShoppingListView: React.FC<Props> = ({
                             <img
                               src={photoThumb}
                               alt="Miniatura do produto"
+                              referrerPolicy="no-referrer"
                               className="w-full h-full object-cover"
                             />
                           ) : (
@@ -1351,7 +1498,7 @@ export const ShoppingListView: React.FC<Props> = ({
                     <div
                       key={item.id}
                       className={`px-4 sm:px-5 py-3 flex items-center gap-3 transition-colors ${
-                        item.checked ? 'bg-slate-50/70' : 'bg-white/80 hover:bg-slate-50/50'
+                        item.checked ? 'bg-slate-50/55' : 'bg-transparent hover:bg-white/60'
                       }`}
                     >
                       {/* Check toggle */}
@@ -1385,6 +1532,7 @@ export const ShoppingListView: React.FC<Props> = ({
                           <img
                             src={displayPhoto}
                             alt={item.description}
+                            referrerPolicy="no-referrer"
                             className="w-full h-full object-cover"
                           />
                         </button>
@@ -1676,6 +1824,7 @@ export const ShoppingListView: React.FC<Props> = ({
             <img
               src={previewPhoto.src}
               alt={previewPhoto.title}
+              referrerPolicy="no-referrer"
               className="w-full aspect-square object-cover rounded-xl border border-slate-100"
             />
           </div>

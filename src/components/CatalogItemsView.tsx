@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Search,
   ShoppingBasket,
+  Sparkles,
   Store,
   Trash2,
   X,
@@ -18,6 +19,7 @@ import type { CatalogItem, ItemUnit, ShoppingItem } from '../types';
 import { ALLOWED_UNITS, ITEM_CATEGORIES } from '../types';
 import { formatBRL, normalizeEan, roundMoney } from '../utils/format';
 import { compressImageToThumbnail } from '../utils/imageThumb';
+import { fetchProductPhotoFromWeb } from '../utils/productPhoto';
 
 interface Props {
   catalogItems: CatalogItem[];
@@ -46,6 +48,7 @@ interface Props {
       lastUnitPrice: number;
       photoThumb: string;
     },
+    options?: { silent?: boolean },
   ) => Promise<number>;
   onDeleteItem: (catalogId: string) => Promise<void>;
   onSyncFromLists: () => Promise<{ created: number; updated: number }>;
@@ -87,7 +90,23 @@ export const CatalogItemsView: React.FC<Props> = ({
   const [photoThumb, setPhotoThumb] = useState('');
   const [saving, setSaving] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [fetchingSinglePhoto, setFetchingSinglePhoto] = useState(false);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Batch internet photo fetch state
+  const [batchFetching, setBatchFetching] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{
+    done: number;
+    total: number;
+    found: number;
+  } | null>(null);
+  const [batchSummary, setBatchSummary] = useState<string | null>(null);
+  const cancelBatchRef = useRef(false);
+
+  const missingPhotoItems = useMemo(
+    () => catalogItems.filter((c) => !c.photoThumb),
+    [catalogItems],
+  );
 
   const stats = useMemo(() => {
     const withEan = catalogItems.filter((c) => c.ean.length >= 4).length;
@@ -255,6 +274,97 @@ export const CatalogItemsView: React.FC<Props> = ({
     }
   };
 
+  const handleFetchSingleModalPhoto = async () => {
+    const cleanDesc = description.trim();
+    const cleanEan = normalizeEan(ean);
+    if (!cleanDesc && !cleanEan) {
+      setModalError('Informe o nome ou o código EAN do produto para buscar a foto.');
+      return;
+    }
+    setFetchingSinglePhoto(true);
+    setModalError(null);
+    try {
+      const res = await fetchProductPhotoFromWeb({ description: cleanDesc, ean: cleanEan });
+      if (res.photoUrl) {
+        setPhotoThumb(res.photoUrl);
+        if (!brand.trim() && res.brand) {
+          setBrand(res.brand);
+        }
+      } else {
+        setModalError('Nenhuma foto encontrada automaticamente para este item. Você pode enviar uma foto manualmente.');
+      }
+    } catch {
+      setModalError('Falha ao buscar foto na internet. Tente novamente.');
+    } finally {
+      setFetchingSinglePhoto(false);
+    }
+  };
+
+  const handleBatchFetchPhotos = async () => {
+    const targets = missingPhotoItems;
+    if (targets.length === 0 || batchFetching) return;
+
+    cancelBatchRef.current = false;
+    setBatchFetching(true);
+    setBatchSummary(null);
+    setInlineError(null);
+    setBatchProgress({ done: 0, total: targets.length, found: 0 });
+
+    let done = 0;
+    let found = 0;
+    const CONCURRENCY = 3;
+
+    try {
+      for (let i = 0; i < targets.length; i += CONCURRENCY) {
+        if (cancelBatchRef.current) break;
+        const slice = targets.slice(i, i + CONCURRENCY);
+
+        await Promise.all(
+          slice.map(async (item) => {
+            if (cancelBatchRef.current) return;
+            try {
+              const res = await fetchProductPhotoFromWeb({
+                description: item.description,
+                ean: item.ean,
+              });
+              if (res.photoUrl && !cancelBatchRef.current) {
+                await onUpdateItem(
+                  item,
+                  {
+                    description: item.description,
+                    ean: item.ean,
+                    brand: item.brand || res.brand || '',
+                    category: item.category,
+                    defaultUnit: item.defaultUnit,
+                    lastUnitPrice: item.lastUnitPrice,
+                    photoThumb: res.photoUrl,
+                  },
+                  { silent: true },
+                );
+                found += 1;
+              }
+            } catch (err) {
+              console.error('Batch photo lookup failed for item:', item.description, err);
+            } finally {
+              done += 1;
+              setBatchProgress({ done, total: targets.length, found });
+            }
+          }),
+        );
+      }
+
+      const stoppedMsg = cancelBatchRef.current ? ' (interrompido)' : '';
+      setBatchSummary(
+        found > 0
+          ? `${found} de ${done} foto(s) encontrada(s) e aplicada(s) automaticamente ao catálogo e às compras${stoppedMsg}.`
+          : `Nenhuma foto automática encontrada para os ${done} itens verificados${stoppedMsg}.`,
+      );
+    } finally {
+      setBatchFetching(false);
+      setBatchProgress(null);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Mobile Sub-navigation between Itens & Supermercados */}
@@ -289,12 +399,29 @@ export const CatalogItemsView: React.FC<Props> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {missingPhotoItems.length > 0 && (
+            <button
+              type="button"
+              disabled={batchFetching}
+              onClick={handleBatchFetchPhotos}
+              className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/90 px-3.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 whitespace-nowrap"
+            >
+              {batchFetching ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Sparkles className="w-4 h-4 text-emerald-600" />
+              )}
+              {batchFetching && batchProgress
+                ? `Buscando (${batchProgress.done}/${batchProgress.total})`
+                : `Buscar fotos (${missingPhotoItems.length})`}
+            </button>
+          )}
           {allListItems.length > 0 && (
             <button
               type="button"
               disabled={syncing}
               onClick={handleSync}
-              className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
+              className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3.5 text-xs font-medium text-slate-700 hover:bg-white disabled:opacity-60 whitespace-nowrap"
             >
               {syncing ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -317,8 +444,57 @@ export const CatalogItemsView: React.FC<Props> = ({
         </div>
       </div>
 
+      {/* Live Batch Photo Fetch Progress */}
+      {batchFetching && batchProgress && (
+        <div className="rounded-2xl bg-white/88 backdrop-blur-md border border-emerald-200 p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-emerald-900 font-medium">
+              <Loader2 className="w-4 h-4 animate-spin text-emerald-600 shrink-0" />
+              <span>
+                Capturando fotos na internet por EAN e descrição...{' '}
+                <strong className="font-mono tabular-nums">
+                  {batchProgress.done}/{batchProgress.total}
+                </strong>{' '}
+                · {batchProgress.found} encontrada(s)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                cancelBatchRef.current = true;
+              }}
+              className="text-xs font-medium text-slate-600 hover:text-red-600 underline underline-offset-2 shrink-0"
+            >
+              Parar
+            </button>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-emerald-100 overflow-hidden">
+            <div
+              className="h-full bg-emerald-600 transition-all duration-300"
+              style={{
+                width: `${Math.round((batchProgress.done / Math.max(1, batchProgress.total)) * 100)}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {batchSummary && !batchFetching && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/90 backdrop-blur-sm px-4 py-3 flex items-center justify-between gap-3 text-xs text-emerald-900">
+          <span>{batchSummary}</span>
+          <button
+            type="button"
+            onClick={() => setBatchSummary(null)}
+            className="text-emerald-700 hover:text-emerald-950 shrink-0"
+            aria-label="Fechar aviso"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Clean KPI strip */}
-      <div className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 grid grid-cols-3 gap-4">
+      <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs p-4 sm:p-5 grid grid-cols-3 gap-4">
         <div>
           <div className="text-xs text-slate-500">Itens cadastrados</div>
           <div className="mt-1 text-xl font-bold font-mono tabular-nums text-slate-900">
@@ -346,7 +522,7 @@ export const CatalogItemsView: React.FC<Props> = ({
       )}
 
       {/* Search & Filters + List */}
-      <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
+      <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs overflow-hidden">
         <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="relative flex-1 max-w-md">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -449,6 +625,7 @@ export const CatalogItemsView: React.FC<Props> = ({
                     <img
                       src={item.photoThumb}
                       alt={item.description}
+                      referrerPolicy="no-referrer"
                       className="w-full h-full object-cover"
                     />
                   </button>
@@ -589,6 +766,7 @@ export const CatalogItemsView: React.FC<Props> = ({
                     <img
                       src={photoThumb}
                       alt="Miniatura do produto"
+                      referrerPolicy="no-referrer"
                       className="w-full h-full object-cover"
                     />
                   ) : (
@@ -598,7 +776,7 @@ export const CatalogItemsView: React.FC<Props> = ({
                 <div className="space-y-1.5 min-w-0">
                   <div className="text-xs font-medium text-slate-800">Foto em miniatura</div>
                   <p className="text-[11px] text-slate-500">
-                    Tire uma foto da embalagem ou escolha da galeria. Reduzida automaticamente para carregar rápido.
+                    Busque automaticamente na internet pelo EAN/nome ou envie uma foto da embalagem.
                   </p>
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <input
@@ -609,6 +787,19 @@ export const CatalogItemsView: React.FC<Props> = ({
                       onChange={handlePhotoUpload}
                       className="hidden"
                     />
+                    <button
+                      type="button"
+                      disabled={fetchingSinglePhoto}
+                      onClick={handleFetchSingleModalPhoto}
+                      className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 text-xs font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-60"
+                    >
+                      {fetchingSinglePhoto ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5 text-emerald-600" />
+                      )}
+                      {fetchingSinglePhoto ? 'Buscando...' : 'Buscar na internet'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => photoInputRef.current?.click()}
@@ -827,6 +1018,7 @@ export const CatalogItemsView: React.FC<Props> = ({
             <img
               src={previewPhoto.src}
               alt={previewPhoto.title}
+              referrerPolicy="no-referrer"
               className="w-full aspect-square object-cover rounded-xl border border-slate-100"
             />
           </div>

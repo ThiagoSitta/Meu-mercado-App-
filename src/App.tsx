@@ -741,7 +741,7 @@ export default function App() {
       <MarketBackdrop />
 
       {/* Desktop Sidebar (240px) */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:fixed lg:inset-y-0 bg-white/85 backdrop-blur-md border-r border-slate-200/80 z-30">
+      <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:fixed lg:inset-y-0 bg-white/78 backdrop-blur-md border-r border-slate-200/80 z-30">
         <div className="h-16 px-5 flex items-center gap-2.5 border-b border-slate-100">
           <span className="w-8 h-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
             <ShoppingBasket className="w-4 h-4" />
@@ -811,7 +811,7 @@ export default function App() {
       {/* Main Column */}
       <div className="relative z-10 flex-1 lg:pl-60 flex flex-col min-w-0">
         {/* Top Bar (52px mobile / 64px desktop) */}
-        <header className="sticky top-0 z-20 h-14 lg:h-16 bg-white/85 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-6 flex items-center justify-between gap-4">
+        <header className="sticky top-0 z-20 h-14 lg:h-16 bg-white/78 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 min-w-0">
             <span className="lg:hidden w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
               <ShoppingBasket className="w-4 h-4" />
@@ -938,7 +938,7 @@ export default function App() {
                 await createCatalogItem(activeHouseholdId, uid, input);
                 showToast(`Item "${input.description}" cadastrado.`);
               }}
-              onUpdateItem={async (item, updates) => {
+              onUpdateItem={async (item, updates, options) => {
                 if (!activeHouseholdId) return 0;
                 const synced = await updateCatalogItem(
                   activeHouseholdId,
@@ -946,11 +946,13 @@ export default function App() {
                   updates,
                   allItems,
                 );
-                showToast(
-                  synced > 0
-                    ? `Item atualizado e sincronizado em ${synced} registro(s) de compras.`
-                    : 'Item atualizado no cadastro.',
-                );
+                if (!options?.silent) {
+                  showToast(
+                    synced > 0
+                      ? `Item atualizado e sincronizado em ${synced} registro(s) de compras.`
+                      : 'Item atualizado no cadastro.',
+                  );
+                }
                 return synced;
               }}
               onDeleteItem={async (catalogId) => {
@@ -1145,7 +1147,7 @@ export default function App() {
       {/* Mobile Bottom Tab Bar (60px, fits well within 15% mobile sticky cap with 56px top bar) */}
       <nav
         aria-label="Navegação principal"
-        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
+        className="lg:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/85 backdrop-blur-md border-t border-slate-200/80 pb-safe"
       >
         <div className="grid grid-cols-5 h-15 items-center">
           {mobileNavItems.map((item) => {
