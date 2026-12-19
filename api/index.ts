@@ -141,9 +141,16 @@ const PT_BR_RECEIPT_EXPANSIONS: Array<[RegExp, string]> = [
   [/\bPRES\.?\b/gi, 'presunto'],
   [/\bSALS\.?\b/gi, 'salsicha'],
   [/\bSABON\.?\b/gi, 'sabonete'],
+  [/\bLIQ\.?\b/gi, 'liquido'],
+  [/\bCONC\.?\b/gi, 'concentrado'],
+  [/\bTRAD\.?\b/gi, 'tradicional'],
+  [/\bINT\.?\b/gi, 'integral'],
+  [/\bDESN\.?\b/gi, 'desnatado'],
+  [/\bTP\.?\s*1\b/gi, 'tipo 1'],
+  [/\bLT\.?\s+COND\.?\b/gi, 'leite condensado'],
 ];
 
-function cleanProductSearchTerm(description: string): string {
+function expandReceiptDescriptionForGoogle(description: string): string {
   let text = description
     .replace(/\s+/g, ' ')
     .trim();
@@ -151,11 +158,53 @@ function cleanProductSearchTerm(description: string): string {
     text = text.replace(pattern, replacement);
   }
   return text
+    .replace(/[^a-zA-ZÀ-ÿ0-9.,/\s-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 110);
+}
+
+function cleanProductSearchTerm(description: string): string {
+  let text = expandReceiptDescriptionForGoogle(description);
+  return text
     .replace(/\b(\d+(?:[.,]\d+)?\s*(?:kg|g|gr|ml|l|lt|un|und|pct|cx|tp|pet|lata|gf))\b/gi, ' ')
     .replace(/[^a-zA-ZÀ-ÿ0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .slice(0, 80);
+}
+
+function isValidGtin(ean: string): boolean {
+  if (!/^\d{8}$|^\d{12}$|^\d{13}$|^\d{14}$/.test(ean)) return false;
+  if (/^0+$/.test(ean)) return false;
+  const digits = ean.split('').map((d) => Number(d));
+  const checkDigit = digits[digits.length - 1];
+  let sum = 0;
+  for (let i = digits.length - 2, pos = 1; i >= 0; i--, pos++) {
+    sum += digits[i] * (pos % 2 === 1 ? 3 : 1);
+  }
+  const expected = (10 - (sum % 10)) % 10;
+  return expected === checkDigit;
+}
+
+function isSafePublicHttpsUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      /^\d{1,3}(\.\d{1,3}){3}$/.test(host) ||
+      host.includes(':')
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 4500): Promise<T | null> {
@@ -185,7 +234,8 @@ function pickSafeImageUrl(candidates: Array<unknown>): string | null {
     if (
       trimmed.startsWith('https://') &&
       trimmed.length <= 1000 &&
-      !/\.svg(\?|$)/i.test(trimmed)
+      !/\.svg(\?|$)/i.test(trimmed) &&
+      isSafePublicHttpsUrl(trimmed)
     ) {
       return trimmed;
     }
@@ -193,11 +243,176 @@ function pickSafeImageUrl(candidates: Array<unknown>): string | null {
   return null;
 }
 
+async function checkCosmosPhotoUrl(ean: string): Promise<string | null> {
+  const cleanEan = sanitizeEan(ean);
+  if (!/^\d{8,14}$/.test(cleanEan)) return null;
+
+  const variants = [cleanEan];
+  if (cleanEan.length === 14 && cleanEan.startsWith('0')) {
+    variants.push(cleanEan.slice(1));
+  }
+
+  for (const code of variants) {
+    const url = `https://cdn-cosmos.bluesoft.com.br/products/${code}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    try {
+      const res = await fetch(url, {
+        method: 'HEAD',
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: controller.signal,
+      });
+      if (!res.ok) continue;
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const contentLength = Number(res.headers.get('content-length') || '0');
+      if (contentType.includes('text/html') || contentType.includes('application/json')) continue;
+      if (contentLength > 1000 || contentType.startsWith('image/')) {
+        return url;
+      }
+    } catch {
+      // ignore timeout/network error
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return null;
+}
+
+async function verifyReachableImageUrl(rawUrl: string | null): Promise<string | null> {
+  const safe = pickSafeImageUrl([rawUrl]);
+  if (!safe) return null;
+  // Trusted fast image CDNs already verified or guaranteed image hosts
+  if (
+    safe.startsWith('https://cdn-cosmos.bluesoft.com.br/products/') ||
+    safe.startsWith('https://images.openfoodfacts.org/') ||
+    safe.startsWith('https://images.openproductsfacts.org/') ||
+    safe.startsWith('https://images.openbeautyfacts.org/') ||
+    safe.startsWith('https://upload.wikimedia.org/')
+  ) {
+    return safe;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const res = await fetch(safe, {
+      method: 'HEAD',
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('svg')) {
+      return null;
+    }
+    const len = Number(res.headers.get('content-length') || '0');
+    if (ct.startsWith('image/') || len > 1500) {
+      return safe;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Built-in GS1 manufacturer prefix directory for top Brazilian supermarket brands
+// (longest matching prefix wins when Open Food/Products/Beauty Facts has no record)
+const BRAZIL_GS1_PREFIX_BRANDS: Array<[string, string]> = ([
+  ['78960989', 'Ypê (Química Amparo)'],
+  ['78960067', 'Camil'],
+  ['78960890', 'Pilão (JDE)'],
+  ['78960058', '3 Corações'],
+  ['78960511', 'Itambé'],
+  ['78960187', 'Kimberly-Clark'],
+  ['78960619', 'Softys (Elite / Personal)'],
+  ['78961025', 'Kraft Heinz'],
+  ['78960040', 'Fugini'],
+  ['78960360', 'Marilan'],
+  ['78960052', 'Batavo / Lactalis'],
+  ['78960166', 'Predilecta'],
+  ['78960455', 'Heineken'],
+  ['78960658', 'Catupiry'],
+  ['78960222', 'Polenghi'],
+  ['78960526', 'Panco'],
+  ['78960023', 'Pullman / Bimbo'],
+  ['78960663', 'Wickbold'],
+  ['78960050', 'Tirol'],
+  ['78960196', 'Ajinomoto / Sazón'],
+  ['78960325', 'Granado / Phebo'],
+  ['78962923', 'Predilecta'],
+  ['7898215', 'Piracanjuba'],
+  ['7898080', 'Italac'],
+  ['7893500', 'Josapar (Tio João)'],
+  ['7891000', 'Nestlé'],
+  ['7891008', 'Garoto / Nestlé'],
+  ['7891010', 'Johnson & Johnson'],
+  ['7891021', 'Melitta'],
+  ['7891022', 'Bombril'],
+  ['7891024', 'Colgate-Palmolive'],
+  ['7891025', 'Danone'],
+  ['7891027', 'M. Dias Branco (Adria / Vitarella)'],
+  ['7891035', 'Reckitt (Veja / Vanish)'],
+  ['7891037', 'Unilever'],
+  ['7891040', 'P&G (Procter & Gamble)'],
+  ['7891048', 'BRF / Sadia'],
+  ['7891095', 'Kellanova / Kellogg’s'],
+  ['7891098', 'Leão Alimentos (Matte Leão)'],
+  ['7891149', 'Ambev'],
+  ['7891150', 'Unilever'],
+  ['7891164', 'Aurora Coop'],
+  ['7891177', 'Nivea (Beiersdorf)'],
+  ['7891515', 'Perdigão (BRF)'],
+  ['7891910', 'Bunge (Soya / Delícia)'],
+  ['7891959', 'Vigor'],
+  ['7891962', 'Bauducco'],
+  ['7891991', 'Ambev'],
+  ['7892840', 'PepsiCo (Elma Chips / Quaker)'],
+  ['7893000', 'Sadia / Qualy (BRF)'],
+  ['7894321', 'Cargill (Liza / Elefante)'],
+  ['7894900', 'Coca-Cola'],
+  ['7894904', 'Seara (JBS)'],
+  ['7896000', 'JBS / Friboi'],
+  ['7898994', 'Italac'],
+  ['7622300', 'Mondelez (Lacta / Oreo / Tang)'],
+  ['7622210', 'Mondelez (Lacta / Tang)'],
+  ['7500435', 'P&G (Procter & Gamble)'],
+  ['7501009', 'P&G (Procter & Gamble)'],
+  ['5601252', 'Gallo'],
+  ['807680', 'Barilla'],
+  ['9002490', 'Red Bull'],
+] as Array<[string, string]>).sort((a, b) => b[0].length - a[0].length);
+
+function lookupBrandByGs1Prefix(ean: string): string {
+  if (!/^\d{8,14}$/.test(ean)) return '';
+  for (const [prefix, brand] of BRAZIL_GS1_PREFIX_BRANDS) {
+    if (ean.startsWith(prefix)) return brand;
+  }
+  return '';
+}
+
+function cleanBrandName(rawBrands: unknown, rawOwner?: unknown): string {
+  const candidates = [rawBrands, rawOwner];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const first = raw
+      .split(',')[0]
+      ?.replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    if (first && first.length >= 2) return first;
+  }
+  return '';
+}
+
 interface OffProductPayload {
   status?: number;
   product?: {
     product_name?: string;
     brands?: string;
+    brand_owner?: string;
     image_front_small_url?: string;
     image_small_url?: string;
     image_front_thumb_url?: string;
@@ -205,13 +420,13 @@ interface OffProductPayload {
   };
 }
 
-interface OffSearchPayload {
-  products?: Array<{
+interface OffSearchAliciousPayload {
+  hits?: Array<{
+    code?: string;
     product_name?: string;
-    brands?: string;
-    image_front_small_url?: string;
+    brands?: string[] | string;
     image_small_url?: string;
-    image_front_thumb_url?: string;
+    image_front_small_url?: string;
   }>;
 }
 
@@ -228,74 +443,682 @@ interface WikiSearchPayload {
   };
 }
 
-async function lookupProductPhoto(input: {
-  description: string;
-  ean?: string;
-}): Promise<{ photoUrl: string | null; brand: string; source: string | null }> {
-  const cleanEan = sanitizeEan(input.ean);
+function cleanOffBrandsArray(raw: unknown): string {
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item !== 'string') continue;
+      const stripped = item.replace(/^[a-z]{2}:/i, '').trim();
+      if (stripped.length >= 2) return stripped.slice(0, 80);
+    }
+    return '';
+  }
+  if (typeof raw === 'string') {
+    return cleanBrandName(raw.replace(/^[a-z]{2}:/i, ''));
+  }
+  return '';
+}
 
-  // 1. Exact EAN lookup across Open Food Facts, Open Products Facts, and Open Beauty Facts
-  if (/^\d{8,14}$/.test(cleanEan)) {
-    const eanSources: Array<{ host: string; source: string }> = [
-      { host: 'world.openfoodfacts.org', source: 'openfoodfacts_ean' },
-      { host: 'world.openproductsfacts.org', source: 'openproducts_ean' },
-      { host: 'world.openbeautyfacts.org', source: 'openbeauty_ean' },
-    ];
-    for (const entry of eanSources) {
-      const url = `https://${entry.host}/api/v2/product/${cleanEan}.json?fields=product_name,brands,image_front_small_url,image_small_url,image_front_thumb_url,image_url`;
-      const data = await fetchJsonWithTimeout<OffProductPayload>(url, 4000);
-      const p = data?.product;
-      const photoUrl = pickSafeImageUrl([
-        p?.image_front_small_url,
-        p?.image_small_url,
-        p?.image_front_thumb_url,
-        p?.image_url,
-      ]);
-      if (photoUrl) {
-        const brand = String(p?.brands ?? '').split(',')[0]?.trim().slice(0, 80) || '';
-        return { photoUrl, brand, source: entry.source };
+interface ProductLookupResult {
+  ean: string;
+  brand: string;
+  photoUrl: string | null;
+  productName: string;
+  source: string | null;
+  sourceUrl: string | null;
+}
+
+// Short-lived in-memory cache so repeated lookups for the same EAN or product description are instant
+const productLookupCache = new Map<string, { expiresAt: number; data: ProductLookupResult }>();
+const MAX_LOOKUP_CACHE = 400;
+const LOOKUP_CACHE_TTL_MS = 30 * 60 * 1000;
+
+function readLookupCache(key: string): ProductLookupResult | null {
+  const entry = productLookupCache.get(key);
+  if (!entry) return null;
+  if (Date.now() > entry.expiresAt) {
+    productLookupCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function writeLookupCache(key: string, data: ProductLookupResult): void {
+  if (productLookupCache.size >= MAX_LOOKUP_CACHE) {
+    const oldest = productLookupCache.keys().next().value;
+    if (oldest) productLookupCache.delete(oldest);
+  }
+  productLookupCache.set(key, {
+    expiresAt: Date.now() + LOOKUP_CACHE_TTL_MS,
+    data,
+  });
+}
+
+function extractCosmosEanFromTextOrUrl(text: string): string {
+  const matches = text.matchAll(/cosmos\.bluesoft\.com\.br\/produtos\/(\d{8,14})/gi);
+  for (const m of matches) {
+    const code = m[1];
+    if (code && isValidGtin(code)) return code;
+  }
+  return '';
+}
+
+function extractFirstJsonObject(raw: string): Record<string, unknown> | null {
+  const cleaned = raw
+    .replace(/```json\s*/gi, '')
+    .replace(/```\s*/g, '')
+    .trim();
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(cleaned.slice(start, end + 1));
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+// If Gemini hits a 429 rate limit, pause grounded search calls briefly so batch runs fall back instantaneously
+let geminiSearchCooldownUntil = 0;
+
+async function searchCosmosViaDuckDuckGo(query: string): Promise<{
+  ean: string;
+  sourceUrl: string | null;
+}> {
+  const clean = query.trim();
+  if (clean.length < 2) return { ean: '', sourceUrl: null };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4000);
+  try {
+    const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:cosmos.bluesoft.com.br ${clean}`)}`;
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'pt-BR,pt;q=0.9',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return { ean: '', sourceUrl: null };
+    const html = await res.text();
+    const candidates: string[] = [];
+    const matches = html.matchAll(/cosmos\.bluesoft\.com\.br(?:%2F|\/)produtos(?:%2F|\/)(\d{8,14})/gi);
+    for (const m of matches) {
+      const code = m[1];
+      if (code && isValidGtin(code) && !candidates.includes(code)) {
+        candidates.push(code);
+      }
+    }
+    if (candidates.length === 0) return { ean: '', sourceUrl: null };
+    // Prefer Brazilian GS1 prefixes (789 / 790) first
+    const best =
+      candidates.find((c) => c.startsWith('789') || c.startsWith('790')) || candidates[0];
+    return {
+      ean: best,
+      sourceUrl: `https://cosmos.bluesoft.com.br/produtos/${best}`,
+    };
+  } catch {
+    return { ean: '', sourceUrl: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function searchOpenFoodFactsCatalog(query: string): Promise<{
+  ean: string;
+  brand: string;
+  photoUrl: string | null;
+  productName: string;
+}> {
+  const trySearch = async (term: string) => {
+    const url =
+      `https://search.openfoodfacts.org/search?q=${encodeURIComponent(term)}` +
+      '&langs=pt&page_size=6&fields=code,product_name,brands,image_small_url,image_front_small_url';
+    return fetchJsonWithTimeout<OffSearchAliciousPayload>(url, 3800);
+  };
+
+  let data = await trySearch(query);
+  let hits = data?.hits ?? [];
+
+  // Retry with the top 2-3 core words if the full query returned zero hits
+  if (hits.length === 0) {
+    const tokens = query
+      .split(' ')
+      .filter((w) => w.length >= 3 && !/^(tipo|tradicional|liquido|integral|desnatado)$/i.test(w));
+    if (tokens.length >= 2) {
+      data = await trySearch(tokens.slice(0, 3).join(' '));
+      hits = data?.hits ?? [];
+    }
+    if (hits.length === 0 && tokens.length >= 2) {
+      data = await trySearch(tokens.slice(0, 2).join(' '));
+      hits = data?.hits ?? [];
+    }
+  }
+
+  if (hits.length === 0) {
+    return { ean: '', brand: '', photoUrl: null, productName: '' };
+  }
+
+  // Sort Brazilian EANs (789/790) + hits with photo first
+  const ranked = [...hits].sort((a, b) => {
+    const aBr = (a.code || '').startsWith('789') || (a.code || '').startsWith('790') ? 2 : 0;
+    const bBr = (b.code || '').startsWith('789') || (b.code || '').startsWith('790') ? 2 : 0;
+    const aImg = a.image_small_url || a.image_front_small_url ? 1 : 0;
+    const bImg = b.image_small_url || b.image_front_small_url ? 1 : 0;
+    return bBr + bImg - (aBr + aImg);
+  });
+
+  for (const hit of ranked) {
+    const rawCode = sanitizeEan(hit.code);
+    const validEan = rawCode && isValidGtin(rawCode) ? rawCode : '';
+    const photoUrl = pickSafeImageUrl([hit.image_front_small_url, hit.image_small_url]);
+    const brand = cleanOffBrandsArray(hit.brands) || (validEan ? lookupBrandByGs1Prefix(validEan) : '');
+    const productName = String(hit.product_name ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (photoUrl || validEan) {
+      return { ean: validEan, brand, photoUrl, productName };
+    }
+  }
+
+  return { ean: '', brand: '', photoUrl: null, productName: '' };
+}
+
+async function searchProductViaGoogleAndCosmos(input: {
+  description?: string;
+  ean?: string;
+}): Promise<{
+  ean: string;
+  brand: string;
+  productName: string;
+  photoUrl: string | null;
+  sourceUrl: string | null;
+  source: string | null;
+}> {
+  if (!process.env.GEMINI_API_KEY || Date.now() < geminiSearchCooldownUntil) {
+    return {
+      ean: '',
+      brand: '',
+      productName: '',
+      photoUrl: null,
+      sourceUrl: null,
+      source: null,
+    };
+  }
+
+  const cleanEan = sanitizeEan(input.ean);
+  const expandedDesc = expandReceiptDescriptionForGoogle(input.description || '');
+  if (!cleanEan && expandedDesc.length < 2) {
+    return {
+      ean: '',
+      brand: '',
+      productName: '',
+      photoUrl: null,
+      sourceUrl: null,
+      source: null,
+    };
+  }
+
+  try {
+    const ai = getAiClient();
+    const prompt = cleanEan
+      ? `Pesquise no Google usando como referência principal o site cosmos.bluesoft.com.br (ex: site:cosmos.bluesoft.com.br "${cleanEan}") e supermercados brasileiros pelo código EAN/GTIN "${cleanEan}"${expandedDesc ? ` (descrição no cupom: "${expandedDesc}")` : ''}.\n` +
+        'Retorne APENAS um objeto JSON válido com as chaves:\n' +
+        '{"ean":"codigo GTIN/EAN somente digitos","brand":"nome curto da marca ou fabricante brasileiro","productName":"nome oficial do produto","photoUrl":"URL direta https de imagem do produto se encontrada, ou vazio"}\n' +
+        'Regras: nunca invente dados; se não encontrar algum campo, deixe "".'
+      : `Pesquise no Google priorizando o catálogo brasileiro Bluesoft Cosmos (ex: site:cosmos.bluesoft.com.br ${expandedDesc}) e sites de supermercados brasileiros para identificar este produto de supermercado: "${expandedDesc}".\n` +
+        'Descubra o código de barras EAN/GTIN brasileiro real (geralmente 13 dígitos começando com 789 ou 790), a marca/fabricante e o nome oficial do produto.\n' +
+        'Se for um item in natura/a granel sem código EAN de fabricante (ex: banana, tomate, carne de açougue), deixe "ean" vazio "".\n' +
+        'Retorne APENAS um objeto JSON válido com as chaves:\n' +
+        '{"ean":"somente digitos 8 a 14 ou vazio","brand":"marca ou fabricante ou vazio","productName":"nome oficial do produto ou vazio","photoUrl":"URL direta https de imagem do produto se encontrada ou vazio"}\n' +
+        'Regras críticas: NUNCA invente um código EAN; informe "ean" somente se ele aparecer explicitamente nos resultados da busca (ex: URL cosmos.bluesoft.com.br/produtos/789... ou ficha técnica).';
+
+    const interactionPromise = ai.interactions
+      .create({
+        model: 'gemini-helium',
+        input: prompt,
+        tools: [{ type: 'google_search' }],
+        generation_config: { thinking_level: 'low' },
+        store: false,
+      })
+      .catch((err: unknown) => {
+        const status =
+          typeof err === 'object' && err !== null && 'statusCode' in err
+            ? Number((err as { statusCode?: unknown }).statusCode)
+            : 0;
+        if (status === 429) {
+          geminiSearchCooldownUntil = Date.now() + 60_000;
+        }
+        console.error('Google/Cosmos grounded product search error:', status || err);
+        return null;
+      });
+
+    // Guard against slow upstream retries so fallbacks (Cosmos CDN / Open Food Facts / DuckDuckGo) respond quickly
+    const interaction = await Promise.race([
+      interactionPromise,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 8500)),
+    ]);
+
+    if (!interaction) {
+      return {
+        ean: '',
+        brand: '',
+        productName: '',
+        photoUrl: null,
+        sourceUrl: null,
+        source: null,
+      };
+    }
+
+    const outputText = interaction.output_text?.trim() || '';
+
+    // Extract grounded citations from interaction steps (per Google Search grounding spec)
+    const citations: Array<{ url: string; title?: string }> = [];
+    for (const step of interaction.steps ?? []) {
+      if (step.type === 'model_output') {
+        for (const block of step.content ?? []) {
+          if (block.type === 'text') {
+            for (const ann of block.annotations ?? []) {
+              if (ann.type === 'url_citation' && ann.url) {
+                citations.push({ url: ann.url, title: ann.title });
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const cosmosCitation = citations.find((c) =>
+      /cosmos\.bluesoft\.com\.br/i.test(c.url),
+    );
+    let verifiedEan = '';
+    for (const c of citations) {
+      const fromUrl = extractCosmosEanFromTextOrUrl(c.url);
+      if (fromUrl) {
+        verifiedEan = fromUrl;
+        break;
+      }
+    }
+    if (!verifiedEan) {
+      verifiedEan = extractCosmosEanFromTextOrUrl(outputText);
+    }
+
+    const parsed = extractFirstJsonObject(outputText);
+    const jsonEanRaw = sanitizeEan(parsed?.ean);
+    const finalEan =
+      cleanEan ||
+      verifiedEan ||
+      (jsonEanRaw && isValidGtin(jsonEanRaw) ? jsonEanRaw : '');
+
+    const brand = cleanBrandName(parsed?.brand);
+    const productName = String(parsed?.productName ?? '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 120);
+    const photoUrl = pickSafeImageUrl([parsed?.photoUrl]);
+    const sourceUrl = cosmosCitation?.url || citations[0]?.url || (finalEan ? `https://cosmos.bluesoft.com.br/produtos/${finalEan}` : null);
+    const source = cosmosCitation || verifiedEan
+      ? 'cosmos_google'
+      : finalEan || brand || photoUrl
+        ? 'google_search'
+        : null;
+
+    return {
+      ean: finalEan,
+      brand,
+      productName,
+      photoUrl,
+      sourceUrl,
+      source,
+    };
+  } catch (err) {
+    const status =
+      typeof err === 'object' && err !== null && 'statusCode' in err
+        ? Number((err as { statusCode?: unknown }).statusCode)
+        : 0;
+    if (status === 429) {
+      geminiSearchCooldownUntil = Date.now() + 60_000;
+    }
+    console.error('Google/Cosmos grounded product search error:', status || err);
+    return {
+      ean: '',
+      brand: '',
+      productName: '',
+      photoUrl: null,
+      sourceUrl: null,
+      source: null,
+    };
+  }
+}
+
+async function lookupOpenFactsByEan(cleanEan: string): Promise<{
+  brand: string;
+  photoUrl: string | null;
+  productName: string;
+  source: string | null;
+}> {
+  let foundBrand = '';
+  let foundPhoto: string | null = null;
+  let foundName = '';
+  let foundSource: string | null = null;
+
+  const eanSources: Array<{ host: string; source: string }> = [
+    { host: 'world.openfoodfacts.org', source: 'openfoodfacts_ean' },
+    { host: 'world.openproductsfacts.org', source: 'openproducts_ean' },
+    { host: 'world.openbeautyfacts.org', source: 'openbeauty_ean' },
+  ];
+
+  for (const entry of eanSources) {
+    const url = `https://${entry.host}/api/v2/product/${cleanEan}.json?fields=product_name,brands,brand_owner,image_front_small_url,image_small_url,image_front_thumb_url,image_url`;
+    const data = await fetchJsonWithTimeout<OffProductPayload>(url, 3200);
+    if (!data || data.status !== 1 || !data.product) continue;
+
+    const p = data.product;
+    const brand = cleanBrandName(p.brands, p.brand_owner);
+    const photo = pickSafeImageUrl([
+      p.image_front_small_url,
+      p.image_small_url,
+      p.image_front_thumb_url,
+      p.image_url,
+    ]);
+    const productName = String(p.product_name ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+
+    if (!foundBrand && brand) {
+      foundBrand = brand;
+      foundSource = entry.source;
+    }
+    if (!foundPhoto && photo) {
+      foundPhoto = photo;
+      foundSource = foundSource || entry.source;
+    }
+    if (!foundName && productName) {
+      foundName = productName;
+    }
+    if (foundBrand && foundPhoto) break;
+  }
+
+  return { brand: foundBrand, photoUrl: foundPhoto, productName: foundName, source: foundSource };
+}
+
+async function lookupProductByEan(
+  ean: string,
+  description = '',
+): Promise<ProductLookupResult> {
+  const cleanEan = sanitizeEan(ean);
+  if (!/^\d{8,14}$/.test(cleanEan)) {
+    return {
+      ean: '',
+      brand: '',
+      photoUrl: null,
+      productName: '',
+      source: null,
+      sourceUrl: null,
+    };
+  }
+
+  const cacheKey = `ean:${cleanEan}`;
+  const cached = readLookupCache(cacheKey);
+  if (cached && cached.brand && cached.photoUrl) {
+    return cached;
+  }
+
+  // 1. Check Bluesoft Cosmos CDN photo + Open Food/Products/Beauty Facts in parallel
+  const [cosmosPhoto, offRes] = await Promise.all([
+    checkCosmosPhotoUrl(cleanEan),
+    lookupOpenFactsByEan(cleanEan),
+  ]);
+
+  let foundBrand = offRes.brand;
+  let foundPhoto: string | null = cosmosPhoto || offRes.photoUrl;
+  let foundName = offRes.productName;
+  let foundSource: string | null = cosmosPhoto
+    ? 'cosmos_bluesoft'
+    : offRes.source;
+  let foundSourceUrl: string | null = cosmosPhoto
+    ? `https://cosmos.bluesoft.com.br/produtos/${cleanEan}`
+    : null;
+
+  // 2. If missing brand or photo, search Google + Cosmos Bluesoft via Gemini grounding
+  if (!foundBrand || !foundPhoto) {
+    const grounded = await searchProductViaGoogleAndCosmos({
+      ean: cleanEan,
+      description,
+    });
+    if (!foundBrand && grounded.brand) {
+      foundBrand = grounded.brand;
+      foundSource = foundSource || grounded.source;
+    }
+    if (!foundName && grounded.productName) {
+      foundName = grounded.productName;
+    }
+    if (!foundSourceUrl && grounded.sourceUrl) {
+      foundSourceUrl = grounded.sourceUrl;
+    }
+    if (!foundPhoto && grounded.photoUrl) {
+      const verifiedPhoto = await verifyReachableImageUrl(grounded.photoUrl);
+      if (verifiedPhoto) {
+        foundPhoto = verifiedPhoto;
+        foundSource = foundSource || grounded.source;
       }
     }
   }
 
-  // 2. Description search on Open Food Facts Brazil
-  const searchQuery = cleanProductSearchTerm(input.description);
-  if (searchQuery.length >= 2) {
-    const offSearchUrl =
-      `https://br.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(searchQuery)}` +
-      '&search_simple=1&action=process&json=1&page_size=5' +
-      '&fields=product_name,brands,image_front_small_url,image_small_url,image_front_thumb_url';
-    const searchData = await fetchJsonWithTimeout<OffSearchPayload>(offSearchUrl, 4500);
-    for (const p of searchData?.products ?? []) {
-      const photoUrl = pickSafeImageUrl([
-        p.image_front_small_url,
-        p.image_small_url,
-        p.image_front_thumb_url,
+  // 3. GS1 Brazil prefix fallback for manufacturer
+  if (!foundBrand) {
+    const gs1Brand = lookupBrandByGs1Prefix(cleanEan);
+    if (gs1Brand) {
+      foundBrand = gs1Brand;
+      foundSource = foundSource || 'gs1_prefix';
+    }
+  }
+
+  const result: ProductLookupResult = {
+    ean: cleanEan,
+    brand: foundBrand,
+    photoUrl: foundPhoto,
+    productName: foundName,
+    source: foundSource,
+    sourceUrl: foundSourceUrl,
+  };
+  if (result.brand || result.photoUrl) {
+    writeLookupCache(cacheKey, result);
+  }
+  return result;
+}
+
+async function lookupProductPhoto(input: {
+  description: string;
+  ean?: string;
+}): Promise<ProductLookupResult> {
+  const cleanEan = sanitizeEan(input.ean);
+  const cleanDesc = (input.description || '').trim();
+  const hasValidInputEan = /^\d{8,14}$/.test(cleanEan);
+
+  const cacheKey = hasValidInputEan
+    ? `prod:ean:${cleanEan}`
+    : `prod:desc:${expandReceiptDescriptionForGoogle(cleanDesc).toLowerCase()}`;
+  const cached = readLookupCache(cacheKey);
+  if (cached && cached.photoUrl && (cached.ean || cached.brand)) {
+    return cached;
+  }
+
+  let discoveredEan = hasValidInputEan ? cleanEan : '';
+  let discoveredBrand = '';
+  let discoveredPhoto: string | null = null;
+  let discoveredName = '';
+  let discoveredSource: string | null = null;
+  let discoveredSourceUrl: string | null = null;
+
+  // 1. Exact EAN lookup (Cosmos Bluesoft CDN + Open Food/Products/Beauty Facts + Google/Cosmos grounding)
+  if (hasValidInputEan) {
+    const eanMatch = await lookupProductByEan(cleanEan, cleanDesc);
+    discoveredBrand = eanMatch.brand;
+    discoveredPhoto = eanMatch.photoUrl;
+    discoveredName = eanMatch.productName;
+    discoveredSource = eanMatch.source;
+    discoveredSourceUrl = eanMatch.sourceUrl;
+    if (discoveredPhoto) {
+      const result: ProductLookupResult = {
+        ean: discoveredEan,
+        brand: discoveredBrand,
+        photoUrl: discoveredPhoto,
+        productName: discoveredName,
+        source: discoveredSource,
+        sourceUrl: discoveredSourceUrl,
+      };
+      writeLookupCache(cacheKey, result);
+      return result;
+    }
+  }
+
+  // 2. No EAN yet: Search Google + Bluesoft Cosmos (Gemini Search + DuckDuckGo Cosmos in parallel!)
+  if (!hasValidInputEan && cleanDesc.length >= 2) {
+    const expandedForWeb = expandReceiptDescriptionForGoogle(cleanDesc);
+    const [grounded, ddgCosmos] = await Promise.all([
+      searchProductViaGoogleAndCosmos({ description: cleanDesc }),
+      searchCosmosViaDuckDuckGo(expandedForWeb),
+    ]);
+
+    if (grounded.ean && isValidGtin(grounded.ean)) {
+      discoveredEan = grounded.ean;
+      discoveredSource = grounded.source;
+      discoveredSourceUrl = grounded.sourceUrl;
+    } else if (ddgCosmos.ean && isValidGtin(ddgCosmos.ean)) {
+      discoveredEan = ddgCosmos.ean;
+      discoveredSource = 'cosmos_bluesoft';
+      discoveredSourceUrl = ddgCosmos.sourceUrl;
+    }
+
+    if (grounded.brand) {
+      discoveredBrand = grounded.brand;
+    }
+    if (grounded.productName) {
+      discoveredName = grounded.productName;
+    }
+    if (!discoveredSourceUrl && grounded.sourceUrl) {
+      discoveredSourceUrl = grounded.sourceUrl;
+    }
+    if (!discoveredSource && grounded.source) {
+      discoveredSource = grounded.source;
+    }
+
+    // Once Google/Cosmos gives us a real verified EAN, grab the official packaging photo from Cosmos CDN & Open Food Facts!
+    if (discoveredEan) {
+      const [cosmosPhoto, offRes] = await Promise.all([
+        checkCosmosPhotoUrl(discoveredEan),
+        lookupOpenFactsByEan(discoveredEan),
       ]);
-      if (photoUrl) {
-        const brand = String(p.brands ?? '').split(',')[0]?.trim().slice(0, 80) || '';
-        return { photoUrl, brand, source: 'openfoodfacts_search' };
+      if (cosmosPhoto) {
+        discoveredPhoto = cosmosPhoto;
+        discoveredSource = 'cosmos_bluesoft';
+        discoveredSourceUrl = `https://cosmos.bluesoft.com.br/produtos/${discoveredEan}`;
+      } else if (offRes.photoUrl) {
+        discoveredPhoto = offRes.photoUrl;
+        discoveredSource = offRes.source || discoveredSource;
+      }
+      if (!discoveredBrand && offRes.brand) {
+        discoveredBrand = offRes.brand;
+      }
+      if (!discoveredBrand) {
+        const gs1 = lookupBrandByGs1Prefix(discoveredEan);
+        if (gs1) discoveredBrand = gs1;
+      }
+      if (!discoveredName && offRes.productName) {
+        discoveredName = offRes.productName;
       }
     }
 
-    // 3. Fallback to Portuguese Wikipedia thumbnails (great for fruits, vegetables, meats, staples)
+    // If still no photo, verify any direct photoUrl found by Google Search
+    if (!discoveredPhoto && grounded.photoUrl) {
+      const verified = await verifyReachableImageUrl(grounded.photoUrl);
+      if (verified) {
+        discoveredPhoto = verified;
+        discoveredSource = discoveredSource || 'google_search';
+      }
+    }
+
+    if (discoveredPhoto) {
+      const result: ProductLookupResult = {
+        ean: discoveredEan,
+        brand: discoveredBrand,
+        photoUrl: discoveredPhoto,
+        productName: discoveredName,
+        source: discoveredSource,
+        sourceUrl: discoveredSourceUrl,
+      };
+      writeLookupCache(cacheKey, result);
+      return result;
+    }
+  }
+
+  // 3. Fallback: Open Food Facts Search-a-licious API (public, fast, returns Brazilian 789 EAN + brand + photo)
+  const searchQuery = cleanProductSearchTerm(cleanDesc);
+  if (searchQuery.length >= 2) {
+    const offHit = await searchOpenFoodFactsCatalog(searchQuery);
+    if (offHit.ean && !discoveredEan) {
+      discoveredEan = offHit.ean;
+    }
+    if (offHit.brand && !discoveredBrand) {
+      discoveredBrand = offHit.brand;
+    }
+    if (offHit.productName && !discoveredName) {
+      discoveredName = offHit.productName;
+    }
+
+    // If Open Food Facts gave us an EAN, prefer high-res Bluesoft Cosmos CDN photo when available!
+    let candidatePhoto = offHit.photoUrl;
+    if (offHit.ean && !candidatePhoto) {
+      candidatePhoto = await checkCosmosPhotoUrl(offHit.ean);
+    }
+    if (candidatePhoto) {
+      const result: ProductLookupResult = {
+        ean: discoveredEan,
+        brand: discoveredBrand,
+        photoUrl: candidatePhoto,
+        productName: discoveredName,
+        source: candidatePhoto.includes('cdn-cosmos.bluesoft.com.br')
+          ? 'cosmos_bluesoft'
+          : 'openfoodfacts_search',
+        sourceUrl:
+          discoveredSourceUrl ||
+          (discoveredEan ? `https://cosmos.bluesoft.com.br/produtos/${discoveredEan}` : null),
+      };
+      writeLookupCache(cacheKey, result);
+      return result;
+    }
+
+    // 4. Fallback: Portuguese Wikipedia thumbnails (great for fruits, vegetables, meats, staples without EAN)
     const coreWords = searchQuery.split(' ').filter((w) => w.length >= 3).slice(0, 2).join(' ') || searchQuery;
     const wikiUrl =
       `https://pt.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(coreWords)}` +
       '&gsrlimit=3&prop=pageimages&piprop=thumbnail&pithumbsize=200&format=json';
-    const wikiData = await fetchJsonWithTimeout<WikiSearchPayload>(wikiUrl, 4000);
+    const wikiData = await fetchJsonWithTimeout<WikiSearchPayload>(wikiUrl, 3500);
     const pages = Object.values(wikiData?.query?.pages ?? {}).sort(
       (a, b) => (a.index ?? 99) - (b.index ?? 99),
     );
     for (const page of pages) {
       const photoUrl = pickSafeImageUrl([page.thumbnail?.source]);
       if (photoUrl) {
-        return { photoUrl, brand: '', source: 'wikipedia' };
+        const result: ProductLookupResult = {
+          ean: discoveredEan,
+          brand: discoveredBrand,
+          photoUrl,
+          productName: discoveredName,
+          source: 'wikipedia',
+          sourceUrl: discoveredSourceUrl,
+        };
+        writeLookupCache(cacheKey, result);
+        return result;
       }
     }
   }
 
-  return { photoUrl: null, brand: '', source: null };
+  return {
+    ean: discoveredEan,
+    brand: discoveredBrand,
+    photoUrl: discoveredPhoto,
+    productName: discoveredName,
+    source: discoveredSource || (discoveredBrand ? 'gs1_prefix' : null),
+    sourceUrl: discoveredSourceUrl,
+  };
 }
 
 async function parseVoicePhraseWithGemini(phrase: string): Promise<ParsedReceiptItem[]> {
@@ -585,7 +1408,7 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Automatic product photo lookup by EAN and Brazilian product description
+  // Automatic EAN, manufacturer, and product photo lookup using Bluesoft Cosmos + Google Search + Open Food Facts
   app.post('/api/fetch-product-photo', async (req, res) => {
     try {
       const body = (req.body ?? {}) as { description?: unknown; ean?: unknown };
@@ -600,8 +1423,36 @@ export function createApiApp(): express.Express {
       const result = await lookupProductPhoto({ description, ean });
       res.json(result);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Erro ao buscar foto do produto.';
-      console.error('Product photo lookup error:', err);
+      const message = err instanceof Error ? err.message : 'Erro ao buscar dados e foto do produto.';
+      console.error('Product photo/EAN lookup error:', err);
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Automatic manufacturer/brand (and optional product info/photo) lookup by EAN barcode or description
+  app.post('/api/lookup-ean', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as { ean?: unknown; description?: unknown };
+      const ean = typeof body.ean === 'string' ? body.ean.trim().slice(0, 32) : '';
+      const description = typeof body.description === 'string' ? body.description.trim().slice(0, 120) : '';
+      const cleanEan = sanitizeEan(ean);
+
+      if (/^\d{8,14}$/.test(cleanEan)) {
+        const result = await lookupProductByEan(cleanEan, description);
+        res.json(result);
+        return;
+      }
+
+      if (description.length >= 2) {
+        const result = await lookupProductPhoto({ description });
+        res.json(result);
+        return;
+      }
+
+      res.status(400).json({ error: 'Informe um código EAN válido (8 a 14 dígitos) ou a descrição do produto.' });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Erro ao consultar produto pelo EAN ou descrição.';
+      console.error('EAN lookup error:', err);
       res.status(500).json({ error: message });
     }
   });

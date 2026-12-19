@@ -354,7 +354,7 @@ export async function createShoppingListWithItems(
       const matchedCatalog =
         (ean ? catalogByEan.get(ean) : undefined) ?? catalogByName.get(normalizedKey);
       const finalEan = ean || matchedCatalog?.ean || '';
-      const finalPhoto = (d.photoThumb || matchedCatalog?.photoThumb || '').slice(0, 25000);
+      const finalPhoto = (matchedCatalog?.photoThumb || d.photoThumb || '').slice(0, 25000);
       const quantity = roundQty(d.quantity);
       const unitPrice = roundMoney(d.unitPrice);
       const totalPrice = roundMoney(quantity * unitPrice);
@@ -492,11 +492,18 @@ export async function addItemToActiveList(
     photoThumb?: string;
   },
   existingItems: ShoppingItem[],
+  existingCatalog: CatalogItem[] = [],
 ): Promise<string> {
   const itemId = generateSafeId('itm');
   const path = `households/${householdId}/items/${itemId}`;
   const description = itemInput.description.trim().slice(0, 120);
-  const ean = normalizeEan(itemInput.ean);
+  const normalizedKey = normalizeProductKey(description);
+  const incomingEan = normalizeEan(itemInput.ean);
+  const matchedCatalog =
+    (incomingEan ? existingCatalog.find((c) => c.ean && c.ean === incomingEan) : undefined) ??
+    existingCatalog.find((c) => c.normalizedKey === normalizedKey);
+  const ean = incomingEan || matchedCatalog?.ean || '';
+  const photoThumb = (itemInput.photoThumb || matchedCatalog?.photoThumb || '').slice(0, 25000);
   const quantity = roundQty(itemInput.quantity);
   const unitPrice = roundMoney(itemInput.unitPrice);
   const totalPrice = roundMoney(quantity * unitPrice);
@@ -509,14 +516,14 @@ export async function addItemToActiveList(
       householdId,
       listId: list.id,
       description,
-      normalizedKey: normalizeProductKey(description),
+      normalizedKey,
       ean,
       quantity,
       unit: normalizeUnit(itemInput.unit),
       unitPrice,
       totalPrice,
       checked: false,
-      photoThumb: (itemInput.photoThumb || '').slice(0, 25000),
+      photoThumb,
       addedBy: uid,
       addedByName: (userName || 'Usuário').trim().slice(0, 80),
       createdAt: serverTimestamp(),
@@ -553,17 +560,33 @@ export async function addManyItemsToActiveList(
     photoThumb?: string;
   }>,
   existingItems: ShoppingItem[],
+  existingCatalog: CatalogItem[] = [],
 ): Promise<number> {
   const path = `households/${householdId}/items`;
+  const catalogByEan = new Map<string, CatalogItem>();
+  const catalogByKey = new Map<string, CatalogItem>();
+  existingCatalog.forEach((c) => {
+    if (c.ean) catalogByEan.set(c.ean, c);
+    catalogByKey.set(c.normalizedKey, c);
+  });
+
   const clean = newItems
-    .map((i) => ({
-      description: i.description.trim().slice(0, 120),
-      ean: normalizeEan(i.ean),
-      quantity: roundQty(i.quantity),
-      unit: normalizeUnit(i.unit),
-      unitPrice: roundMoney(i.unitPrice),
-      photoThumb: (i.photoThumb || '').slice(0, 25000),
-    }))
+    .map((i) => {
+      const description = i.description.trim().slice(0, 120);
+      const normalizedKey = normalizeProductKey(description);
+      const incomingEan = normalizeEan(i.ean);
+      const matchedCatalog =
+        (incomingEan ? catalogByEan.get(incomingEan) : undefined) ?? catalogByKey.get(normalizedKey);
+      return {
+        description,
+        normalizedKey,
+        ean: incomingEan || matchedCatalog?.ean || '',
+        quantity: roundQty(i.quantity),
+        unit: normalizeUnit(i.unit),
+        unitPrice: roundMoney(i.unitPrice),
+        photoThumb: (i.photoThumb || matchedCatalog?.photoThumb || '').slice(0, 25000),
+      };
+    })
     .filter((i) => i.description.length > 0);
 
   if (clean.length === 0) return 0;
@@ -578,7 +601,7 @@ export async function addManyItemsToActiveList(
         householdId,
         listId: list.id,
         description: item.description,
-        normalizedKey: normalizeProductKey(item.description),
+        normalizedKey: item.normalizedKey,
         ean: item.ean,
         quantity: item.quantity,
         unit: item.unit,
@@ -831,11 +854,16 @@ export async function upsertCatalogItemsFromEntries(
   entries: Array<{
     description: string;
     ean?: string;
+    brand?: string;
     category?: string;
     unit: ItemUnit;
     unitPrice: number;
     photoThumb?: string;
   }>,
+  options?: {
+    overwritePhotoWithIncoming?: boolean;
+    allListItems?: ShoppingItem[];
+  },
 ): Promise<{ created: number; updated: number }> {
   const path = `households/${householdId}/catalogItems`;
   const byEan = new Map<string, CatalogItem>();
@@ -852,6 +880,7 @@ export async function upsertCatalogItemsFromEntries(
       description: string;
       normalizedKey: string;
       ean: string;
+      brand?: string;
       category?: string;
       unit: ItemUnit;
       unitPrice: number;
@@ -866,12 +895,15 @@ export async function upsertCatalogItemsFromEntries(
     const ean = normalizeEan(raw.ean);
     const key = ean.length >= 4 ? `ean:${ean}` : `name:${normalizedKey}`;
     const prev = deduped.get(key);
+    const incomingBrand =
+      raw.brand !== undefined ? raw.brand.trim().slice(0, 80) : prev?.brand;
     const incomingCategory =
       raw.category !== undefined ? raw.category.trim().slice(0, 60) : prev?.category;
     deduped.set(key, {
       description: prev?.description || description,
       normalizedKey,
       ean: ean || prev?.ean || '',
+      brand: incomingBrand,
       category: incomingCategory,
       unit: normalizeUnit(raw.unit),
       unitPrice: roundMoney(raw.unitPrice) > 0 ? roundMoney(raw.unitPrice) : (prev?.unitPrice ?? 0),
@@ -883,6 +915,8 @@ export async function upsertCatalogItemsFromEntries(
   let updated = 0;
   const ops: Array<() => void> = [];
   const batch = writeBatch(db);
+  const overwritePhoto = Boolean(options?.overwritePhotoWithIncoming);
+  const allListItems = options?.allListItems ?? [];
 
   for (const entry of deduped.values()) {
     if (ops.length >= 300) break;
@@ -892,13 +926,19 @@ export async function upsertCatalogItemsFromEntries(
     if (existing) {
       const nextPrice = entry.unitPrice > 0 ? entry.unitPrice : existing.lastUnitPrice;
       const nextEan = existing.ean || entry.ean;
-      const nextPhoto = existing.photoThumb || entry.photoThumb;
+      // Preserve user's saved default photo unless user explicitly set a new photo on this item
+      const nextPhoto =
+        overwritePhoto && entry.photoThumb
+          ? entry.photoThumb
+          : existing.photoThumb || entry.photoThumb;
+      const nextBrand = existing.brand || (entry.brand ?? '');
       const nextCategory =
         entry.category !== undefined ? entry.category : existing.category;
       const changed =
         nextPrice !== existing.lastUnitPrice ||
         nextEan !== existing.ean ||
         nextPhoto !== existing.photoThumb ||
+        nextBrand !== existing.brand ||
         nextCategory !== existing.category;
       if (changed) {
         ops.push(() => {
@@ -909,12 +949,36 @@ export async function upsertCatalogItemsFromEntries(
             defaultUnit: existing.defaultUnit,
             updatedAt: serverTimestamp(),
           };
+          if (nextBrand !== existing.brand) {
+            payload.brand = nextBrand;
+          }
           if (nextCategory !== existing.category) {
             payload.category = nextCategory;
           }
           batch.update(doc(db, 'households', householdId, 'catalogItems', existing.id), payload);
         });
         updated += 1;
+      }
+
+      // If user explicitly updated the item's photo, propagate it as default across existing list entries
+      if (overwritePhoto && entry.photoThumb && allListItems.length > 0) {
+        const matchingItems = allListItems
+          .filter((it) => {
+            const sameEan = Boolean(nextEan && it.ean && it.ean === nextEan);
+            const sameKey = it.normalizedKey === existing.normalizedKey || it.normalizedKey === entry.normalizedKey;
+            return (sameEan || sameKey) && (it.photoThumb || '') !== entry.photoThumb;
+          })
+          .slice(0, 100);
+        for (const it of matchingItems) {
+          if (ops.length >= 380) break;
+          ops.push(() => {
+            batch.update(doc(db, 'households', householdId, 'items', it.id), {
+              ean: it.ean || nextEan,
+              photoThumb: entry.photoThumb,
+              updatedAt: serverTimestamp(),
+            });
+          });
+        }
       }
     } else {
       const catalogId = generateSafeId('cat');
@@ -924,7 +988,7 @@ export async function upsertCatalogItemsFromEntries(
           description: entry.description,
           normalizedKey: entry.normalizedKey,
           ean: entry.ean,
-          brand: '',
+          brand: entry.brand ?? '',
           category: entry.category ?? '',
           defaultUnit: entry.unit,
           lastUnitPrice: entry.unitPrice,

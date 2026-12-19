@@ -73,12 +73,14 @@ interface Props {
     updates: {
       description: string;
       ean?: string;
+      brand?: string;
       category?: string;
       quantity: number;
       unit: ItemUnit;
       unitPrice: number;
       photoThumb: string;
     },
+    options?: { silent?: boolean },
   ) => Promise<void>;
   onToggleItemChecked: (itemId: string, checked: boolean) => Promise<void>;
   onDeleteItem: (itemId: string) => Promise<void>;
@@ -158,6 +160,7 @@ export const ShoppingListView: React.FC<Props> = ({
   const [editPrice, setEditPrice] = useState('0');
   const [editPhoto, setEditPhoto] = useState('');
   const [savingItemId, setSavingItemId] = useState<string | null>(null);
+  const [lookingUpEditEan, setLookingUpEditEan] = useState(false);
   const editItemPhotoRef = useRef<HTMLInputElement | null>(null);
 
   // Lightbox + confirm states
@@ -449,7 +452,7 @@ export const ShoppingListView: React.FC<Props> = ({
     }
   };
 
-  const startEditItem = (item: ShoppingItem, currentCategory = '') => {
+  const startEditItem = (item: ShoppingItem, currentCategory = '', currentPhoto = '') => {
     setEditingItemId(item.id);
     setEditDesc(item.description);
     setEditEan(item.ean || '');
@@ -459,7 +462,7 @@ export const ShoppingListView: React.FC<Props> = ({
     setEditQty(String(item.quantity));
     setEditUnit(item.unit);
     setEditPrice(String(item.unitPrice));
-    setEditPhoto(item.photoThumb || '');
+    setEditPhoto(currentPhoto || item.photoThumb || '');
   };
 
   const handleSaveEditItem = async (item: ShoppingItem) => {
@@ -537,7 +540,7 @@ export const ShoppingListView: React.FC<Props> = ({
 
     let done = 0;
     let found = 0;
-    const CONCURRENCY = 3;
+    const CONCURRENCY = 2;
 
     try {
       for (let i = 0; i < targets.length; i += CONCURRENCY) {
@@ -556,16 +559,22 @@ export const ShoppingListView: React.FC<Props> = ({
                 description: item.description,
                 ean: lookupEan,
               });
-              if (res.photoUrl && !cancelListPhotosRef.current) {
-                await onUpdateItem(item, {
-                  description: item.description,
-                  ean: lookupEan,
-                  quantity: item.quantity,
-                  unit: item.unit,
-                  unitPrice: item.unitPrice,
-                  photoThumb: res.photoUrl,
-                });
-                found += 1;
+              const resolvedEan = lookupEan || res.ean || '';
+              if ((res.photoUrl || (!lookupEan && res.ean)) && !cancelListPhotosRef.current) {
+                await onUpdateItem(
+                  item,
+                  {
+                    description: item.description,
+                    ean: resolvedEan,
+                    brand: res.brand || undefined,
+                    quantity: item.quantity,
+                    unit: item.unit,
+                    unitPrice: item.unitPrice,
+                    photoThumb: res.photoUrl || item.photoThumb || '',
+                  },
+                  { silent: true },
+                );
+                if (res.photoUrl) found += 1;
               }
             } catch (err) {
               console.error('List item photo lookup failed:', item.description, err);
@@ -579,7 +588,7 @@ export const ShoppingListView: React.FC<Props> = ({
 
       setListPhotoNotice(
         found > 0
-          ? `${found} de ${done} foto(s) encontrada(s) e salva(s) automaticamente.`
+          ? `${found} de ${done} foto(s) encontrada(s) via Bluesoft Cosmos/Google e salva(s) automaticamente.`
           : `Nenhuma foto automática encontrada para os ${done} itens verificados.`,
       );
     } finally {
@@ -1545,17 +1554,49 @@ export const ShoppingListView: React.FC<Props> = ({
 
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-2">
-                            <div className="relative w-44">
-                              <Barcode className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                              <input
-                                type="text"
-                                inputMode="numeric"
-                                maxLength={32}
-                                value={editEan}
-                                onChange={(e) => setEditEan(e.target.value)}
-                                placeholder="EAN / Barras"
-                                className="w-full min-h-[36px] rounded-lg border border-slate-200 bg-white pl-8 pr-2 text-xs font-mono tabular-nums text-slate-800"
-                              />
+                            <div className="inline-flex items-center gap-1">
+                              <div className="relative w-40">
+                                <Barcode className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  maxLength={32}
+                                  value={editEan}
+                                  onChange={(e) => setEditEan(e.target.value)}
+                                  placeholder="EAN / Barras"
+                                  className="w-full min-h-[36px] rounded-lg border border-slate-200 bg-white pl-8 pr-2 text-xs font-mono tabular-nums text-slate-800"
+                                />
+                              </div>
+                              <button
+                                type="button"
+                                disabled={lookingUpEditEan || editDesc.trim().length < 2}
+                                onClick={async () => {
+                                  setLookingUpEditEan(true);
+                                  try {
+                                    const res = await fetchProductPhotoFromWeb({
+                                      description: editDesc.trim(),
+                                      ean: normalizeEan(editEan),
+                                    });
+                                    if (res.ean && !normalizeEan(editEan)) {
+                                      setEditEan(res.ean);
+                                    }
+                                    if (res.photoUrl && !editPhoto) {
+                                      setEditPhoto(res.photoUrl);
+                                    }
+                                  } finally {
+                                    setLookingUpEditEan(false);
+                                  }
+                                }}
+                                title="Buscar EAN e foto pela descrição no Google / Bluesoft Cosmos"
+                                className="min-h-[36px] inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap"
+                              >
+                                {lookingUpEditEan ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Search className="w-3 h-3" />
+                                )}
+                                Buscar EAN
+                              </button>
                             </div>
                             <div className="inline-flex items-center gap-1">
                               <select
@@ -1596,10 +1637,11 @@ export const ShoppingListView: React.FC<Props> = ({
                             <button
                               type="button"
                               onClick={() => editItemPhotoRef.current?.click()}
+                              title="A foto escolhida fica salva como padrão deste item nas compras atuais e futuras"
                               className="min-h-[36px] inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50"
                             >
                               <Camera className="w-3.5 h-3.5" />
-                              {editPhoto ? 'Trocar foto' : 'Adicionar foto'}
+                              {editPhoto ? 'Trocar foto padrão' : 'Definir foto padrão'}
                             </button>
                             {editPhoto && (
                               <button
@@ -1729,7 +1771,7 @@ export const ShoppingListView: React.FC<Props> = ({
                       ) : (
                         <label
                           className="w-10 h-10 rounded-lg border border-dashed border-slate-200 flex items-center justify-center text-slate-400 shrink-0 cursor-pointer hover:border-emerald-400 hover:text-emerald-600"
-                          title="Adicionar foto miniatura"
+                          title="Adicionar foto padrão do item (salva para compras atuais e futuras)"
                         >
                           <ImageIcon className="w-4 h-4" />
                           <input
@@ -1796,8 +1838,10 @@ export const ShoppingListView: React.FC<Props> = ({
 
                         <button
                           type="button"
-                          onClick={() => startEditItem(item, matchedCatalog?.category || '')}
-                          title="Editar item, categoria, unidade (kg/un), preço, EAN ou foto"
+                          onClick={() =>
+                            startEditItem(item, matchedCatalog?.category || '', displayPhoto)
+                          }
+                          title="Editar item, categoria, unidade (kg/un), preço, EAN ou foto padrão"
                           aria-label="Editar item"
                           className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-100"
                         >

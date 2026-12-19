@@ -83,7 +83,13 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { MarketBackdrop } from './components/MarketBackdrop';
 import { APP_VERSION, VersionNotesModal } from './components/VersionNotesModal';
-import { generateSafeId, normalizeCategoryName, normalizeSupermarketName } from './utils/format';
+import {
+  generateSafeId,
+  normalizeCategoryName,
+  normalizeEan,
+  normalizeSupermarketName,
+} from './utils/format';
+import { lookupManufacturerByEan } from './utils/productPhoto';
 
 function isPermissionDeniedError(err: unknown): boolean {
   const code =
@@ -518,6 +524,7 @@ export default function App() {
         `${profile.displayName} (Voz)`,
         flatItems,
         existingForTarget,
+        catalogItems,
       );
       if (added > 0) {
         showToast(`${added} item(ns) recebidos por comando de voz.`);
@@ -526,7 +533,16 @@ export default function App() {
     } catch {
       return 0;
     }
-  }, [household?.voiceWebhookKey, activeHouseholdId, uid, profile, activeEditableList, allItems, showToast]);
+  }, [
+    household?.voiceWebhookKey,
+    activeHouseholdId,
+    uid,
+    profile,
+    activeEditableList,
+    allItems,
+    catalogItems,
+    showToast,
+  ]);
 
   // Check voice webhook queue when returning focus to the app
   useEffect(() => {
@@ -1111,17 +1127,61 @@ export default function App() {
       catalogItems,
     );
 
+    // Resolve manufacturers (and Cosmos photos when missing) automatically by EAN for items in the receipt
+    const existingBrandByEan = new Map<string, string>();
+    const existingPhotoByEan = new Map<string, string>();
+    catalogItems.forEach((c) => {
+      if (c.ean && c.brand.trim()) existingBrandByEan.set(c.ean, c.brand.trim());
+      if (c.ean && c.photoThumb) existingPhotoByEan.set(c.ean, c.photoThumb);
+    });
+    const descByEan = new Map<string, string>();
+    payload.items.forEach((i) => {
+      const code = normalizeEan(i.ean);
+      if (/^\d{8,14}$/.test(code) && !descByEan.has(code)) {
+        if (!existingBrandByEan.has(code) || !existingPhotoByEan.has(code)) {
+          descByEan.set(code, i.description);
+        }
+      }
+    });
+    const eanEntriesToLookup = Array.from(descByEan.entries()).slice(0, 20);
+
+    const resolvedBrands = new Map<string, string>();
+    const resolvedPhotos = new Map<string, string>();
+    if (eanEntriesToLookup.length > 0) {
+      const lookupTask = (async () => {
+        const CONCURRENCY = 4;
+        for (let i = 0; i < eanEntriesToLookup.length; i += CONCURRENCY) {
+          const slice = eanEntriesToLookup.slice(i, i + CONCURRENCY);
+          await Promise.all(
+            slice.map(async ([code, desc]) => {
+              const res = await lookupManufacturerByEan(code, desc);
+              if (res.brand) resolvedBrands.set(code, res.brand);
+              if (res.photoUrl) resolvedPhotos.set(code, res.photoUrl);
+            }),
+          );
+        }
+      })();
+      await Promise.race([
+        lookupTask,
+        new Promise<void>((resolve) => window.setTimeout(resolve, 3200)),
+      ]);
+    }
+
     await upsertCatalogItemsFromEntries(
       activeHouseholdId,
       uid,
       catalogItems,
-      payload.items.map((i) => ({
-        description: i.description,
-        ean: i.ean,
-        unit: i.unit,
-        unitPrice: i.unitPrice,
-        photoThumb: i.photoThumb,
-      })),
+      payload.items.map((i) => {
+        const cleanCode = normalizeEan(i.ean);
+        return {
+          description: i.description,
+          ean: i.ean,
+          brand: cleanCode ? resolvedBrands.get(cleanCode) || '' : '',
+          unit: i.unit,
+          unitPrice: i.unitPrice,
+          photoThumb: i.photoThumb || (cleanCode ? resolvedPhotos.get(cleanCode) || '' : ''),
+        };
+      }),
     );
 
     setSelectedListId(newId);
@@ -1307,10 +1367,29 @@ export default function App() {
                   profile.displayName,
                   input,
                   selectedListItems,
+                  catalogItems,
                 );
-                await upsertCatalogItemsFromEntries(activeHouseholdId, uid, catalogItems, [input]);
+                const cleanEan = normalizeEan(input.ean);
+                let resolvedBrand = '';
+                if (/^\d{8,14}$/.test(cleanEan)) {
+                  const existingCat = catalogItems.find((c) => c.ean === cleanEan);
+                  if (!existingCat?.brand.trim()) {
+                    const res = await lookupManufacturerByEan(cleanEan, input.description);
+                    if (res.brand) resolvedBrand = res.brand;
+                  }
+                }
+                await upsertCatalogItemsFromEntries(
+                  activeHouseholdId,
+                  uid,
+                  catalogItems,
+                  [{ ...input, brand: resolvedBrand || undefined }],
+                  {
+                    overwritePhotoWithIncoming: Boolean(input.photoThumb),
+                    allListItems: allItems,
+                  },
+                );
               }}
-              onUpdateItem={async (item, updates) => {
+              onUpdateItem={async (item, updates, options) => {
                 if (!activeHouseholdId || !uid || !selectedList) return;
                 await updateItemInList(
                   activeHouseholdId,
@@ -1319,7 +1398,30 @@ export default function App() {
                   updates,
                   selectedListItems,
                 );
-                await upsertCatalogItemsFromEntries(activeHouseholdId, uid, catalogItems, [updates]);
+                const cleanEan = normalizeEan(updates.ean);
+                let resolvedBrand = updates.brand || '';
+                if (!resolvedBrand && /^\d{8,14}$/.test(cleanEan)) {
+                  const existingCat = catalogItems.find((c) => c.ean === cleanEan);
+                  if (!existingCat?.brand.trim()) {
+                    const res = await lookupManufacturerByEan(cleanEan, updates.description);
+                    if (res.brand) resolvedBrand = res.brand;
+                  }
+                }
+                const photoWasSet = Boolean(updates.photoThumb);
+                const photoChanged = photoWasSet && updates.photoThumb !== item.photoThumb;
+                await upsertCatalogItemsFromEntries(
+                  activeHouseholdId,
+                  uid,
+                  catalogItems,
+                  [{ ...updates, brand: resolvedBrand || undefined }],
+                  {
+                    overwritePhotoWithIncoming: photoWasSet,
+                    allListItems: allItems,
+                  },
+                );
+                if (!options?.silent && photoChanged) {
+                  showToast('Foto salva como padrão deste item para compras atuais e futuras.');
+                }
               }}
               onToggleItemChecked={async (itemId, checked) => {
                 if (!activeHouseholdId) return;
@@ -1417,6 +1519,7 @@ export default function App() {
                     photoThumb: catItem.photoThumb,
                   },
                   currentTargetItems,
+                  catalogItems,
                 );
                 showToast(`"${catItem.description}" incluído em "${activeEditableList.title}".`);
               }}
@@ -1516,6 +1619,7 @@ export default function App() {
                   profile.displayName,
                   items,
                   currentTargetItems,
+                  catalogItems,
                 );
               }}
               onRegenerateVoiceKey={async () => {

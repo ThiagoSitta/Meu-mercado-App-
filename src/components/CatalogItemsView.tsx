@@ -1,6 +1,7 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Barcode,
+  Building2,
   Camera,
   Image as ImageIcon,
   Loader2,
@@ -20,7 +21,7 @@ import type { CatalogItem, ItemUnit, ProductCategory, ShoppingItem } from '../ty
 import { ALLOWED_UNITS } from '../types';
 import { formatBRL, normalizeCategoryName, normalizeEan, roundMoney } from '../utils/format';
 import { compressImageToThumbnail } from '../utils/imageThumb';
-import { fetchProductPhotoFromWeb } from '../utils/productPhoto';
+import { fetchProductPhotoFromWeb, lookupManufacturerByEan } from '../utils/productPhoto';
 
 interface Props {
   catalogItems: CatalogItem[];
@@ -101,7 +102,17 @@ export const CatalogItemsView: React.FC<Props> = ({
   const [saving, setSaving] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [fetchingSinglePhoto, setFetchingSinglePhoto] = useState(false);
+  const [lookingUpEan, setLookingUpEan] = useState(false);
+  const [discoveringEan, setDiscoveringEan] = useState(false);
+  const [eanLookupHint, setEanLookupHint] = useState<string | null>(null);
+  const [eanSourceUrl, setEanSourceUrl] = useState<string | null>(null);
+  const lastAutoLookedEanRef = useRef<string>('');
+  const brandRef = useRef<string>('');
   const photoInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    brandRef.current = brand;
+  }, [brand]);
 
   // Inline quick-create category inside item modal
   const [showNewCategoryInput, setShowNewCategoryInput] = useState(false);
@@ -109,11 +120,44 @@ export const CatalogItemsView: React.FC<Props> = ({
   const [creatingCategory, setCreatingCategory] = useState(false);
 
   // Sync external category filter if navigated from CategoriesView
-  React.useEffect(() => {
+  useEffect(() => {
     if (initialCategoryFilter) {
       setCategoryFilter(initialCategoryFilter);
     }
   }, [initialCategoryFilter]);
+
+  // Auto-fill manufacturer when user enters a valid 8-14 digit EAN in the item modal
+  useEffect(() => {
+    if (!modalOpen) return;
+    const cleanEan = normalizeEan(ean);
+    if (!/^\d{8,14}$/.test(cleanEan)) return;
+    if (brand.trim()) return;
+    if (lastAutoLookedEanRef.current === cleanEan) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      if (cancelled || brandRef.current.trim()) return;
+      lastAutoLookedEanRef.current = cleanEan;
+      setLookingUpEan(true);
+      setEanLookupHint(null);
+      try {
+        const res = await lookupManufacturerByEan(cleanEan, description.trim());
+        if (cancelled) return;
+        if (res.brand && !brandRef.current.trim()) {
+          setBrand(res.brand);
+          setEanSourceUrl(res.sourceUrl);
+          setEanLookupHint('Fabricante preenchido automaticamente pelo EAN.');
+        }
+      } finally {
+        if (!cancelled) setLookingUpEan(false);
+      }
+    }, 550);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [modalOpen, ean, brand, description]);
 
   // Batch internet photo fetch state
   const [batchFetching, setBatchFetching] = useState(false);
@@ -125,10 +169,40 @@ export const CatalogItemsView: React.FC<Props> = ({
   const [batchSummary, setBatchSummary] = useState<string | null>(null);
   const cancelBatchRef = useRef(false);
 
+  // Batch manufacturer lookup by EAN state
+  const [batchFetchingBrands, setBatchFetchingBrands] = useState(false);
+  const [brandBatchProgress, setBrandBatchProgress] = useState<{
+    done: number;
+    total: number;
+    found: number;
+  } | null>(null);
+  const cancelBrandBatchRef = useRef(false);
+
+  // Batch EAN discovery by product description (Google + Bluesoft Cosmos)
+  const [batchFetchingEans, setBatchFetchingEans] = useState(false);
+  const [eanBatchProgress, setEanBatchProgress] = useState<{
+    done: number;
+    total: number;
+    found: number;
+  } | null>(null);
+  const cancelEanBatchRef = useRef(false);
+
   const missingPhotoItems = useMemo(
     () => catalogItems.filter((c) => !c.photoThumb),
     [catalogItems],
   );
+
+  const missingEanItems = useMemo(
+    () => catalogItems.filter((c) => !/^\d{8,14}$/.test(c.ean)),
+    [catalogItems],
+  );
+
+  const missingBrandWithEanItems = useMemo(
+    () => catalogItems.filter((c) => /^\d{8,14}$/.test(c.ean) && !c.brand.trim()),
+    [catalogItems],
+  );
+
+  const anyBatchRunning = batchFetching || batchFetchingBrands || batchFetchingEans;
 
   const stats = useMemo(() => {
     const withEan = catalogItems.filter((c) => c.ean.length >= 4).length;
@@ -198,6 +272,9 @@ export const CatalogItemsView: React.FC<Props> = ({
     setDefaultUnit('un');
     setLastUnitPrice('');
     setPhotoThumb('');
+    setEanLookupHint(null);
+    setEanSourceUrl(null);
+    lastAutoLookedEanRef.current = '';
     setShowNewCategoryInput(false);
     setNewCategoryName('');
     setModalError(null);
@@ -213,6 +290,9 @@ export const CatalogItemsView: React.FC<Props> = ({
     setDefaultUnit(item.defaultUnit);
     setLastUnitPrice(item.lastUnitPrice > 0 ? String(item.lastUnitPrice) : '');
     setPhotoThumb(item.photoThumb || '');
+    setEanLookupHint(null);
+    setEanSourceUrl(null);
+    lastAutoLookedEanRef.current = item.brand.trim() ? normalizeEan(item.ean || '') : '';
     setShowNewCategoryInput(false);
     setNewCategoryName('');
     setModalError(null);
@@ -354,11 +434,22 @@ export const CatalogItemsView: React.FC<Props> = ({
     setModalError(null);
     try {
       const res = await fetchProductPhotoFromWeb({ description: cleanDesc, ean: cleanEan });
+      if (res.ean && !cleanEan) {
+        setEan(res.ean);
+        lastAutoLookedEanRef.current = res.ean;
+      }
+      if (!brand.trim() && res.brand) {
+        setBrand(res.brand);
+      }
+      if (res.sourceUrl) {
+        setEanSourceUrl(res.sourceUrl);
+      }
       if (res.photoUrl) {
         setPhotoThumb(res.photoUrl);
-        if (!brand.trim() && res.brand) {
-          setBrand(res.brand);
-        }
+      } else if (res.ean || res.brand) {
+        setEanLookupHint(
+          'EAN/fabricante localizados via Google/Cosmos, mas nenhuma foto disponível. Você pode enviar uma foto manualmente.',
+        );
       } else {
         setModalError('Nenhuma foto encontrada automaticamente para este item. Você pode enviar uma foto manualmente.');
       }
@@ -369,9 +460,209 @@ export const CatalogItemsView: React.FC<Props> = ({
     }
   };
 
+  const handleDiscoverEanByDescription = async () => {
+    const cleanDesc = description.trim();
+    if (cleanDesc.length < 2) {
+      setEanLookupHint('Digite a descrição do produto para buscar o EAN no Google e no Bluesoft Cosmos.');
+      return;
+    }
+    setDiscoveringEan(true);
+    setEanLookupHint(null);
+    setEanSourceUrl(null);
+    setModalError(null);
+    try {
+      const res = await fetchProductPhotoFromWeb({ description: cleanDesc });
+      const parts: string[] = [];
+      if (res.ean) {
+        setEan(res.ean);
+        lastAutoLookedEanRef.current = res.ean;
+        parts.push(`EAN ${res.ean}`);
+      }
+      if (res.brand && !brand.trim()) {
+        setBrand(res.brand);
+        parts.push(`fabricante ${res.brand}`);
+      }
+      if (res.photoUrl && !photoThumb) {
+        setPhotoThumb(res.photoUrl);
+        parts.push('foto do produto');
+      }
+      if (res.sourceUrl) {
+        setEanSourceUrl(res.sourceUrl);
+      }
+      if (parts.length > 0) {
+        setEanLookupHint(`Encontrado via Google / Bluesoft Cosmos: ${parts.join(', ')}.`);
+      } else {
+        setEanLookupHint(
+          'Não foi possível localizar um EAN específico para esta descrição (itens in natura/a granel normalmente não possuem EAN).',
+        );
+      }
+    } catch {
+      setEanLookupHint('Falha ao consultar Google/Bluesoft Cosmos. Tente novamente.');
+    } finally {
+      setDiscoveringEan(false);
+    }
+  };
+
+  const handleLookupBrandByEanManual = async () => {
+    const cleanEan = normalizeEan(ean);
+    if (!/^\d{8,14}$/.test(cleanEan)) {
+      setEanLookupHint('Informe um código EAN válido (8 a 14 dígitos) para identificar o fabricante.');
+      return;
+    }
+    setLookingUpEan(true);
+    setEanLookupHint(null);
+    lastAutoLookedEanRef.current = cleanEan;
+    try {
+      const res = await lookupManufacturerByEan(cleanEan, description.trim());
+      if (res.sourceUrl) setEanSourceUrl(res.sourceUrl);
+      if (!photoThumb && res.photoUrl) {
+        setPhotoThumb(res.photoUrl);
+      }
+      if (res.brand) {
+        setBrand(res.brand);
+        setEanLookupHint('Fabricante preenchido automaticamente via Bluesoft Cosmos / Google.');
+      } else {
+        setEanLookupHint('Fabricante não encontrado nas bases públicas para este EAN. Você pode digitar manualmente.');
+      }
+    } finally {
+      setLookingUpEan(false);
+    }
+  };
+
+  const handleBatchFetchEans = async () => {
+    const targets = missingEanItems;
+    if (targets.length === 0 || anyBatchRunning) return;
+
+    cancelEanBatchRef.current = false;
+    setBatchFetchingEans(true);
+    setBatchSummary(null);
+    setInlineError(null);
+    setEanBatchProgress({ done: 0, total: targets.length, found: 0 });
+
+    let done = 0;
+    let found = 0;
+    const CONCURRENCY = 2;
+
+    try {
+      for (let i = 0; i < targets.length; i += CONCURRENCY) {
+        if (cancelEanBatchRef.current) break;
+        const slice = targets.slice(i, i + CONCURRENCY);
+
+        await Promise.all(
+          slice.map(async (item) => {
+            if (cancelEanBatchRef.current) return;
+            try {
+              const res = await fetchProductPhotoFromWeb({
+                description: item.description,
+              });
+              const hasNewEan = Boolean(res.ean && /^\d{8,14}$/.test(res.ean));
+              const hasNewBrand = Boolean(!item.brand.trim() && res.brand);
+              const hasNewPhoto = Boolean(!item.photoThumb && res.photoUrl);
+
+              if ((hasNewEan || hasNewBrand || hasNewPhoto) && !cancelEanBatchRef.current) {
+                await onUpdateItem(
+                  item,
+                  {
+                    description: item.description,
+                    ean: hasNewEan ? res.ean : item.ean,
+                    brand: item.brand || res.brand || '',
+                    category: item.category,
+                    defaultUnit: item.defaultUnit,
+                    lastUnitPrice: item.lastUnitPrice,
+                    // Never overwrite a photo the user already set
+                    photoThumb: item.photoThumb || res.photoUrl || '',
+                  },
+                  { silent: true },
+                );
+                if (hasNewEan) found += 1;
+              }
+            } catch (err) {
+              console.error('Batch EAN discovery failed for item:', item.description, err);
+            } finally {
+              done += 1;
+              setEanBatchProgress({ done, total: targets.length, found });
+            }
+          }),
+        );
+      }
+
+      const stoppedMsg = cancelEanBatchRef.current ? ' (interrompido)' : '';
+      setBatchSummary(
+        found > 0
+          ? `${found} de ${done} código(s) EAN localizado(s) via Google/Bluesoft Cosmos e aplicados ao catálogo${stoppedMsg}.`
+          : `Nenhum código EAN automático localizado para os ${done} itens verificados${stoppedMsg}.`,
+      );
+    } finally {
+      setBatchFetchingEans(false);
+      setEanBatchProgress(null);
+    }
+  };
+
+  const handleBatchFetchBrandsByEan = async () => {
+    const targets = missingBrandWithEanItems;
+    if (targets.length === 0 || anyBatchRunning) return;
+
+    cancelBrandBatchRef.current = false;
+    setBatchFetchingBrands(true);
+    setBatchSummary(null);
+    setInlineError(null);
+    setBrandBatchProgress({ done: 0, total: targets.length, found: 0 });
+
+    let done = 0;
+    let found = 0;
+    const CONCURRENCY = 3;
+
+    try {
+      for (let i = 0; i < targets.length; i += CONCURRENCY) {
+        if (cancelBrandBatchRef.current) break;
+        const slice = targets.slice(i, i + CONCURRENCY);
+
+        await Promise.all(
+          slice.map(async (item) => {
+            if (cancelBrandBatchRef.current) return;
+            try {
+              const res = await lookupManufacturerByEan(item.ean, item.description);
+              if (res.brand && !cancelBrandBatchRef.current) {
+                await onUpdateItem(
+                  item,
+                  {
+                    description: item.description,
+                    ean: item.ean,
+                    brand: res.brand,
+                    category: item.category,
+                    defaultUnit: item.defaultUnit,
+                    lastUnitPrice: item.lastUnitPrice,
+                    photoThumb: item.photoThumb,
+                  },
+                  { silent: true },
+                );
+                found += 1;
+              }
+            } catch (err) {
+              console.error('Batch EAN manufacturer lookup failed for item:', item.description, err);
+            } finally {
+              done += 1;
+              setBrandBatchProgress({ done, total: targets.length, found });
+            }
+          }),
+        );
+      }
+
+      const stoppedMsg = cancelBrandBatchRef.current ? ' (interrompido)' : '';
+      setBatchSummary(
+        found > 0
+          ? `${found} de ${done} fabricante(s) identificado(s) pelo EAN e salvos no catálogo${stoppedMsg}.`
+          : `Nenhum fabricante encontrado automaticamente para os ${done} itens com EAN verificados${stoppedMsg}.`,
+      );
+    } finally {
+      setBatchFetchingBrands(false);
+      setBrandBatchProgress(null);
+    }
+  };
+
   const handleBatchFetchPhotos = async () => {
     const targets = missingPhotoItems;
-    if (targets.length === 0 || batchFetching) return;
+    if (targets.length === 0 || anyBatchRunning) return;
 
     cancelBatchRef.current = false;
     setBatchFetching(true);
@@ -381,7 +672,7 @@ export const CatalogItemsView: React.FC<Props> = ({
 
     let done = 0;
     let found = 0;
-    const CONCURRENCY = 3;
+    const CONCURRENCY = 2;
 
     try {
       for (let i = 0; i < targets.length; i += CONCURRENCY) {
@@ -396,21 +687,24 @@ export const CatalogItemsView: React.FC<Props> = ({
                 description: item.description,
                 ean: item.ean,
               });
-              if (res.photoUrl && !cancelBatchRef.current) {
+              const hasPhoto = Boolean(res.photoUrl);
+              const hasNewEan = Boolean(!item.ean && res.ean && /^\d{8,14}$/.test(res.ean));
+              const hasNewBrand = Boolean(!item.brand.trim() && res.brand);
+              if ((hasPhoto || hasNewEan || hasNewBrand) && !cancelBatchRef.current) {
                 await onUpdateItem(
                   item,
                   {
                     description: item.description,
-                    ean: item.ean,
+                    ean: item.ean || (hasNewEan ? res.ean : ''),
                     brand: item.brand || res.brand || '',
                     category: item.category,
                     defaultUnit: item.defaultUnit,
                     lastUnitPrice: item.lastUnitPrice,
-                    photoThumb: res.photoUrl,
+                    photoThumb: res.photoUrl || item.photoThumb,
                   },
                   { silent: true },
                 );
-                found += 1;
+                if (hasPhoto) found += 1;
               }
             } catch (err) {
               console.error('Batch photo lookup failed for item:', item.description, err);
@@ -425,7 +719,7 @@ export const CatalogItemsView: React.FC<Props> = ({
       const stoppedMsg = cancelBatchRef.current ? ' (interrompido)' : '';
       setBatchSummary(
         found > 0
-          ? `${found} de ${done} foto(s) encontrada(s) e aplicada(s) automaticamente ao catálogo e às compras${stoppedMsg}.`
+          ? `${found} de ${done} foto(s) encontrada(s) via Bluesoft Cosmos/Google e aplicada(s) ao catálogo e às compras${stoppedMsg}.`
           : `Nenhuma foto automática encontrada para os ${done} itens verificados${stoppedMsg}.`,
       );
     } finally {
@@ -476,10 +770,46 @@ export const CatalogItemsView: React.FC<Props> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {missingEanItems.length > 0 && (
+            <button
+              type="button"
+              disabled={anyBatchRunning}
+              onClick={handleBatchFetchEans}
+              title="Buscar códigos EAN, fabricantes e fotos pela descrição usando Google e Bluesoft Cosmos"
+              className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3.5 text-xs font-semibold text-slate-800 hover:bg-white disabled:opacity-60 whitespace-nowrap"
+            >
+              {batchFetchingEans ? (
+                <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+              ) : (
+                <Barcode className="w-4 h-4 text-emerald-600" />
+              )}
+              {batchFetchingEans && eanBatchProgress
+                ? `EANs (${eanBatchProgress.done}/${eanBatchProgress.total})`
+                : `Buscar EANs (${missingEanItems.length})`}
+            </button>
+          )}
+          {missingBrandWithEanItems.length > 0 && (
+            <button
+              type="button"
+              disabled={anyBatchRunning}
+              onClick={handleBatchFetchBrandsByEan}
+              title="Preencher automaticamente o fabricante dos itens com EAN cadastrado"
+              className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white/90 px-3.5 text-xs font-semibold text-slate-800 hover:bg-white disabled:opacity-60 whitespace-nowrap"
+            >
+              {batchFetchingBrands ? (
+                <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+              ) : (
+                <Building2 className="w-4 h-4 text-emerald-600" />
+              )}
+              {batchFetchingBrands && brandBatchProgress
+                ? `Fabricantes (${brandBatchProgress.done}/${brandBatchProgress.total})`
+                : `Fabricantes por EAN (${missingBrandWithEanItems.length})`}
+            </button>
+          )}
           {missingPhotoItems.length > 0 && (
             <button
               type="button"
-              disabled={batchFetching}
+              disabled={anyBatchRunning}
               onClick={handleBatchFetchPhotos}
               className="min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/90 px-3.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60 whitespace-nowrap"
             >
@@ -521,6 +851,76 @@ export const CatalogItemsView: React.FC<Props> = ({
         </div>
       </div>
 
+      {/* Live Batch EAN Discovery Progress */}
+      {batchFetchingEans && eanBatchProgress && (
+        <div className="rounded-2xl bg-white/88 backdrop-blur-md border border-emerald-200 p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-emerald-900 font-medium">
+              <Loader2 className="w-4 h-4 animate-spin text-emerald-600 shrink-0" />
+              <span>
+                Pesquisando códigos EAN, fabricantes e fotos via Google e Bluesoft Cosmos...{' '}
+                <strong className="font-mono tabular-nums">
+                  {eanBatchProgress.done}/{eanBatchProgress.total}
+                </strong>{' '}
+                · {eanBatchProgress.found} EAN(s) encontrado(s)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                cancelEanBatchRef.current = true;
+              }}
+              className="text-xs font-medium text-slate-600 hover:text-red-600 underline underline-offset-2 shrink-0"
+            >
+              Parar
+            </button>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-emerald-100 overflow-hidden">
+            <div
+              className="h-full bg-emerald-600 transition-all duration-300"
+              style={{
+                width: `${Math.round((eanBatchProgress.done / Math.max(1, eanBatchProgress.total)) * 100)}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Live Batch Manufacturer Lookup Progress */}
+      {batchFetchingBrands && brandBatchProgress && (
+        <div className="rounded-2xl bg-white/88 backdrop-blur-md border border-emerald-200 p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-emerald-900 font-medium">
+              <Loader2 className="w-4 h-4 animate-spin text-emerald-600 shrink-0" />
+              <span>
+                Identificando fabricantes pelo código EAN (Cosmos / Google)...{' '}
+                <strong className="font-mono tabular-nums">
+                  {brandBatchProgress.done}/{brandBatchProgress.total}
+                </strong>{' '}
+                · {brandBatchProgress.found} preenchido(s)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                cancelBrandBatchRef.current = true;
+              }}
+              className="text-xs font-medium text-slate-600 hover:text-red-600 underline underline-offset-2 shrink-0"
+            >
+              Parar
+            </button>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-emerald-100 overflow-hidden">
+            <div
+              className="h-full bg-emerald-600 transition-all duration-300"
+              style={{
+                width: `${Math.round((brandBatchProgress.done / Math.max(1, brandBatchProgress.total)) * 100)}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Live Batch Photo Fetch Progress */}
       {batchFetching && batchProgress && (
         <div className="rounded-2xl bg-white/88 backdrop-blur-md border border-emerald-200 p-4 space-y-2.5">
@@ -528,7 +928,7 @@ export const CatalogItemsView: React.FC<Props> = ({
             <div className="flex items-center gap-2 text-emerald-900 font-medium">
               <Loader2 className="w-4 h-4 animate-spin text-emerald-600 shrink-0" />
               <span>
-                Capturando fotos na internet por EAN e descrição...{' '}
+                Capturando fotos no Bluesoft Cosmos e Google por EAN e descrição...{' '}
                 <strong className="font-mono tabular-nums">
                   {batchProgress.done}/{batchProgress.total}
                 </strong>{' '}
@@ -556,7 +956,7 @@ export const CatalogItemsView: React.FC<Props> = ({
         </div>
       )}
 
-      {batchSummary && !batchFetching && (
+      {batchSummary && !anyBatchRunning && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50/90 backdrop-blur-sm px-4 py-3 flex items-center justify-between gap-3 text-xs text-emerald-900">
           <span>{batchSummary}</span>
           <button
@@ -887,9 +1287,9 @@ export const CatalogItemsView: React.FC<Props> = ({
                   )}
                 </div>
                 <div className="space-y-1.5 min-w-0">
-                  <div className="text-xs font-medium text-slate-800">Foto em miniatura</div>
+                  <div className="text-xs font-medium text-slate-800">Foto padrão do item</div>
                   <p className="text-[11px] text-slate-500">
-                    Busque automaticamente na internet pelo EAN/nome ou envie uma foto da embalagem.
+                    A foto definida aqui fica salva como padrão deste item nas compras atuais e futuras.
                   </p>
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <input
@@ -951,9 +1351,24 @@ export const CatalogItemsView: React.FC<Props> = ({
 
               {/* Dedicated EAN / Manufacturer Barcode line */}
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Código EAN / Código de Barras do fabricante
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-slate-600">
+                    Código EAN / Código de Barras do fabricante
+                  </label>
+                  <button
+                    type="button"
+                    disabled={discoveringEan || description.trim().length < 2}
+                    onClick={handleDiscoverEanByDescription}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 disabled:text-slate-400 disabled:cursor-not-allowed whitespace-nowrap"
+                  >
+                    {discoveringEan ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Search className="w-3 h-3" />
+                    )}
+                    {discoveringEan ? 'Pesquisando...' : 'Buscar EAN pelo nome'}
+                  </button>
+                </div>
                 <div className="relative">
                   <Barcode className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -961,29 +1376,66 @@ export const CatalogItemsView: React.FC<Props> = ({
                     inputMode="numeric"
                     maxLength={32}
                     value={ean}
-                    onChange={(e) => setEan(e.target.value)}
+                    onChange={(e) => {
+                      setEan(e.target.value);
+                      setEanLookupHint(null);
+                      setEanSourceUrl(null);
+                    }}
                     placeholder="Ex: 7893500024996"
                     className="w-full min-h-[44px] rounded-xl border border-slate-200 pl-9 pr-3 text-sm font-mono tabular-nums text-slate-900 focus:border-emerald-500 focus:outline-none"
                   />
                 </div>
                 <p className="text-[11px] text-slate-500 mt-1">
-                  Com o EAN cadastrado, o comparativo reconhece o produto exato mesmo que o cupom de outro supermercado abrevie o nome.
+                  Busca referência no Google e no Bluesoft Cosmos para preencher EAN, fabricante e foto automaticamente.
                 </p>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Marca / Fabricante
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs font-medium text-slate-600">
+                      Marca / Fabricante
+                    </label>
+                    <button
+                      type="button"
+                      disabled={lookingUpEan || !/^\d{8,14}$/.test(normalizeEan(ean))}
+                      onClick={handleLookupBrandByEanManual}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:text-emerald-800 disabled:text-slate-400 disabled:cursor-not-allowed whitespace-nowrap"
+                    >
+                      {lookingUpEan ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Building2 className="w-3 h-3" />
+                      )}
+                      {lookingUpEan ? 'Buscando...' : 'Buscar pelo EAN'}
+                    </button>
+                  </div>
                   <input
                     type="text"
                     maxLength={80}
                     value={brand}
-                    onChange={(e) => setBrand(e.target.value)}
+                    onChange={(e) => {
+                      setBrand(e.target.value);
+                      setEanLookupHint(null);
+                    }}
                     placeholder="Ex: Tio João, Piracanjuba"
                     className="w-full min-h-[44px] rounded-xl border border-slate-200 px-3 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none"
                   />
+                  {eanLookupHint && (
+                    <p className="text-[11px] text-emerald-700 mt-1 leading-snug">
+                      {eanLookupHint}{' '}
+                      {eanSourceUrl && (
+                        <a
+                          href={eanSourceUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline font-medium hover:text-emerald-900"
+                        >
+                          Ver referência
+                        </a>
+                      )}
+                    </p>
+                  )}
                 </div>
                 <div>
                   <div className="flex items-center justify-between gap-2 mb-1">
