@@ -118,7 +118,17 @@ export async function ensureUserAndHousehold(user: User): Promise<UserProfile> {
     };
     batch.set(userRef, profilePayload);
 
-    await batch.commit();
+    try {
+      await batch.commit();
+    } catch (commitErr) {
+      const msg = commitErr instanceof Error ? commitErr.message : String(commitErr);
+      if (msg.toLowerCase().includes('permission')) {
+        await user.getIdToken(true);
+        await batch.commit();
+      } else {
+        throw commitErr;
+      }
+    }
 
     return {
       uid: user.uid,
