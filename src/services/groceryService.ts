@@ -1011,11 +1011,66 @@ export function setLocalPackQuantity(
   }
 }
 
+function getLocalWeightKgKey(householdId: string): string {
+  return `meu_app_mercado_weight_kg_${householdId}`;
+}
+
+export function readLocalWeightKgMap(householdId: string): Record<string, number> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(getLocalWeightKgKey(householdId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, number> = {};
+    for (const [id, val] of Object.entries(parsed)) {
+      if (typeof val === 'number' && Number.isFinite(val) && val > 0 && val <= 10000) {
+        out[id] = roundQty(val);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function setLocalWeightKg(
+  householdId: string,
+  catalogId: string,
+  weightKg?: number,
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const current = readLocalWeightKgMap(householdId);
+    if (
+      typeof weightKg === 'number' &&
+      Number.isFinite(weightKg) &&
+      weightKg > 0 &&
+      weightKg <= 10000
+    ) {
+      current[catalogId] = roundQty(weightKg);
+    } else {
+      delete current[catalogId];
+    }
+    window.localStorage.setItem(getLocalWeightKgKey(householdId), JSON.stringify(current));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 function sanitizePackQuantity(unit: ItemUnit, packQuantity?: number): number | undefined {
   if (unit !== 'pct') return undefined;
   if (typeof packQuantity !== 'number' || !Number.isFinite(packQuantity)) return undefined;
   const rounded = Math.round(packQuantity);
   if (rounded < 1 || rounded > 10000) return undefined;
+  return rounded;
+}
+
+function sanitizeWeightKg(unit: ItemUnit, weightKg?: number): number | undefined {
+  if (unit !== 'kg') return undefined;
+  if (typeof weightKg !== 'number' || !Number.isFinite(weightKg)) return undefined;
+  const rounded = roundQty(weightKg);
+  if (rounded <= 0 || rounded > 10000) return undefined;
   return rounded;
 }
 
@@ -1042,6 +1097,7 @@ export async function createCatalogItem(
     category?: string;
     defaultUnit: ItemUnit;
     packQuantity?: number;
+    weightKg?: number;
     lastUnitPrice: number;
     photoThumb?: string;
   },
@@ -1052,6 +1108,7 @@ export async function createCatalogItem(
   if (!description) throw new Error('Informe a descrição do item.');
   const defaultUnit = normalizeUnit(input.defaultUnit);
   const cleanPackQty = sanitizePackQuantity(defaultUnit, input.packQuantity);
+  const cleanWeightKg = sanitizeWeightKg(defaultUnit, input.weightKg);
 
   const basePayload: Record<string, unknown> = {
     householdId,
@@ -1069,15 +1126,18 @@ export async function createCatalogItem(
   };
 
   setLocalPackQuantity(householdId, catalogId, cleanPackQty);
+  setLocalWeightKg(householdId, catalogId, cleanWeightKg);
 
-  const payloadWithPack =
-    cleanPackQty !== undefined ? { ...basePayload, packQuantity: cleanPackQty } : basePayload;
+  const payloadWithExtras: Record<string, unknown> = { ...basePayload };
+  if (cleanPackQty !== undefined) payloadWithExtras.packQuantity = cleanPackQty;
+  if (cleanWeightKg !== undefined) payloadWithExtras.weightKg = cleanWeightKg;
+  const hasExtras = cleanPackQty !== undefined || cleanWeightKg !== undefined;
 
   try {
-    await setDoc(doc(db, 'households', householdId, 'catalogItems', catalogId), payloadWithPack);
+    await setDoc(doc(db, 'households', householdId, 'catalogItems', catalogId), payloadWithExtras);
     return catalogId;
   } catch (error) {
-    if (cleanPackQty !== undefined && isFirestorePermissionError(error)) {
+    if (hasExtras && isFirestorePermissionError(error)) {
       try {
         await setDoc(doc(db, 'households', householdId, 'catalogItems', catalogId), basePayload);
         return catalogId;
@@ -1099,6 +1159,7 @@ export async function updateCatalogItem(
     category: string;
     defaultUnit: ItemUnit;
     packQuantity?: number;
+    weightKg?: number;
     lastUnitPrice: number;
     photoThumb: string;
   },
@@ -1114,8 +1175,12 @@ export async function updateCatalogItem(
   const rawPackQty =
     'packQuantity' in updates ? updates.packQuantity : catalogItem.packQuantity;
   const cleanPackQty = sanitizePackQuantity(defaultUnit, rawPackQty);
+  const rawWeightKg =
+    'weightKg' in updates ? updates.weightKg : catalogItem.weightKg;
+  const cleanWeightKg = sanitizeWeightKg(defaultUnit, rawWeightKg);
 
   setLocalPackQuantity(householdId, catalogItem.id, cleanPackQty);
+  setLocalWeightKg(householdId, catalogItem.id, cleanWeightKg);
 
   // Propagate updated EAN and photoThumb to matching items already in shopping lists
   const matchingItems = allListItems
@@ -1132,7 +1197,7 @@ export async function updateCatalogItem(
     })
     .slice(0, 200);
 
-  const commitUpdate = async (includePackField: boolean) => {
+  const commitUpdate = async (includeOptionalFields: boolean) => {
     const batch = writeBatch(db);
     const catalogPayload: Record<string, unknown> = {
       description,
@@ -1145,11 +1210,16 @@ export async function updateCatalogItem(
       photoThumb,
       updatedAt: serverTimestamp(),
     };
-    if (includePackField) {
+    if (includeOptionalFields) {
       if (cleanPackQty !== undefined) {
         catalogPayload.packQuantity = cleanPackQty;
       } else if (catalogItem.packQuantity !== undefined) {
         catalogPayload.packQuantity = deleteField();
+      }
+      if (cleanWeightKg !== undefined) {
+        catalogPayload.weightKg = cleanWeightKg;
+      } else if (catalogItem.weightKg !== undefined) {
+        catalogPayload.weightKg = deleteField();
       }
     }
     batch.update(doc(db, 'households', householdId, 'catalogItems', catalogItem.id), catalogPayload);
@@ -1165,14 +1235,17 @@ export async function updateCatalogItem(
     await batch.commit();
   };
 
-  const hasPackChange =
-    cleanPackQty !== undefined || catalogItem.packQuantity !== undefined;
+  const hasOptionalChange =
+    cleanPackQty !== undefined ||
+    catalogItem.packQuantity !== undefined ||
+    cleanWeightKg !== undefined ||
+    catalogItem.weightKg !== undefined;
 
   try {
-    await commitUpdate(hasPackChange);
+    await commitUpdate(hasOptionalChange);
     return matchingItems.length;
   } catch (error) {
-    if (hasPackChange && isFirestorePermissionError(error)) {
+    if (hasOptionalChange && isFirestorePermissionError(error)) {
       try {
         await commitUpdate(false);
         return matchingItems.length;
@@ -1187,6 +1260,7 @@ export async function updateCatalogItem(
 export async function deleteCatalogItem(householdId: string, catalogId: string): Promise<void> {
   const path = `households/${householdId}/catalogItems/${catalogId}`;
   setLocalPackQuantity(householdId, catalogId, undefined);
+  setLocalWeightKg(householdId, catalogId, undefined);
   try {
     await deleteDoc(doc(db, 'households', householdId, 'catalogItems', catalogId));
   } catch (error) {

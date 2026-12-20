@@ -77,6 +77,7 @@ export interface CatalogItem {
   category: string;
   defaultUnit: ItemUnit;
   packQuantity?: number;
+  weightKg?: number;
   lastUnitPrice: number;
   photoThumb: string;
   createdBy: string;

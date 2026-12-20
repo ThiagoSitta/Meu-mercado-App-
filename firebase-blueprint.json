@@ -392,6 +392,10 @@
           "type": "number",
           "description": "Optional number of individual items inside a package when defaultUnit is pct."
         },
+        "weightKg": {
+          "type": "number",
+          "description": "Optional default weight in kilograms when defaultUnit is kg, multiplied by lastUnitPrice (price per kg)."
+        },
         "lastUnitPrice": {
           "type": "number"
         },

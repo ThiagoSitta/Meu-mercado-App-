@@ -580,6 +580,14 @@ export const ShoppingListView: React.FC<Props> = ({
       if (suggestedPrice > 0) setUnitPrice(String(suggestedPrice));
       if (matched.photoThumb) setPhotoThumb(matched.photoThumb);
       setUnit(matched.defaultUnit);
+      if (
+        matched.defaultUnit === 'kg' &&
+        matched.weightKg &&
+        matched.weightKg > 0 &&
+        quantity === '1'
+      ) {
+        setQuantity(String(matched.weightKg));
+      }
     }
   };
 
@@ -592,6 +600,9 @@ export const ShoppingListView: React.FC<Props> = ({
     setItemBrand(cat.brand || '');
     setItemCategory(cat.category || '');
     setUnit(cat.defaultUnit);
+    if (cat.defaultUnit === 'kg' && cat.weightKg && cat.weightKg > 0) {
+      setQuantity(String(cat.weightKg));
+    }
     setUnitPrice(suggestedPrice > 0 ? String(suggestedPrice) : '');
     setPhotoThumb(cat.photoThumb || '');
     setDescFocused(false);
@@ -601,7 +612,12 @@ export const ShoppingListView: React.FC<Props> = ({
   const handlePickCatalogSuggestionImmediate = async (cat: CatalogItem) => {
     if (!selectedList || selectedList.status !== 'active') return;
     const qtyNum = Number.parseFloat(quantity.replace(',', '.'));
-    const safeQty = Number.isFinite(qtyNum) && qtyNum > 0 ? roundQty(qtyNum) : 1;
+    const defaultCatQty =
+      cat.defaultUnit === 'kg' && cat.weightKg && cat.weightKg > 0 ? cat.weightKg : 1;
+    const safeQty =
+      quantity !== '1' && Number.isFinite(qtyNum) && qtyNum > 0
+        ? roundQty(qtyNum)
+        : roundQty(defaultCatQty);
     const avg = averageLookup.find({ ean: cat.ean, normalizedKey: cat.normalizedKey });
     const provisionedPrice =
       avg && avg.avgBoughtUnit > 0 ? avg.avgBoughtUnit : roundMoney(cat.lastUnitPrice);
@@ -943,7 +959,9 @@ export const ShoppingListView: React.FC<Props> = ({
 
   const handleQuickAddFromCatalog = async (cat: CatalogItem) => {
     if (!selectedList || selectedList.status !== 'active') return;
-    const rawQty = catalogQtyById[cat.id] ?? '1';
+    const defaultCatQty =
+      cat.defaultUnit === 'kg' && cat.weightKg && cat.weightKg > 0 ? String(cat.weightKg) : '1';
+    const rawQty = catalogQtyById[cat.id] ?? defaultCatQty;
     const qtyNum = Number.parseFloat(rawQty.replace(',', '.'));
     const safeQty = Number.isFinite(qtyNum) && qtyNum > 0 ? roundQty(qtyNum) : 1;
     const avg = averageLookup.find({ ean: cat.ean, normalizedKey: cat.normalizedKey });
@@ -2269,7 +2287,11 @@ export const ShoppingListView: React.FC<Props> = ({
                           const alreadyInList =
                             currentListMatchKeys.has(key) ||
                             currentListMatchKeys.has(`name:${cat.normalizedKey}`);
-                          const qtyVal = catalogQtyById[cat.id] ?? '1';
+                          const defaultCatQty =
+                            cat.defaultUnit === 'kg' && cat.weightKg && cat.weightKg > 0
+                              ? String(cat.weightKg)
+                              : '1';
+                          const qtyVal = catalogQtyById[cat.id] ?? defaultCatQty;
                           const catAvg = averageLookup.find({
                             ean: cat.ean,
                             normalizedKey: cat.normalizedKey,

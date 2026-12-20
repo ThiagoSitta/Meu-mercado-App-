@@ -60,6 +60,7 @@ import {
   joinFamilyByInviteCode,
   loadSampleFourPurchases,
   readLocalPackQuantities,
+  readLocalWeightKgMap,
   reconcileAndFinalizeShoppingList,
   regenerateHouseholdVoiceKey,
   removeFamilyMember,
@@ -488,11 +489,19 @@ export default function App() {
   const effectiveCatalogItems = useMemo(() => {
     if (!activeHouseholdId) return catalogItems;
     const localPackMap = readLocalPackQuantities(activeHouseholdId);
+    const localWeightMap = readLocalWeightKgMap(activeHouseholdId);
     return catalogItems.map((item) => {
-      if (item.defaultUnit !== 'pct') return item;
-      const mergedPack = item.packQuantity ?? localPackMap[item.id];
-      if (mergedPack && mergedPack >= 1) {
-        return { ...item, packQuantity: mergedPack };
+      if (item.defaultUnit === 'pct') {
+        const mergedPack = item.packQuantity ?? localPackMap[item.id];
+        if (mergedPack && mergedPack >= 1) {
+          return { ...item, packQuantity: mergedPack };
+        }
+      }
+      if (item.defaultUnit === 'kg') {
+        const mergedWeight = item.weightKg ?? localWeightMap[item.id];
+        if (mergedWeight && mergedWeight > 0) {
+          return { ...item, weightKg: mergedWeight };
+        }
       }
       return item;
     });
@@ -1663,7 +1672,10 @@ export default function App() {
                   {
                     description: catItem.description,
                     ean: catItem.ean,
-                    quantity: 1,
+                    quantity:
+                      catItem.defaultUnit === 'kg' && catItem.weightKg && catItem.weightKg > 0
+                        ? catItem.weightKg
+                        : 1,
                     unit: catItem.defaultUnit,
                     unitPrice: catItem.lastUnitPrice,
                     photoThumb: catItem.photoThumb,
