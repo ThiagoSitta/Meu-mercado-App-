@@ -40,6 +40,22 @@ export class ErrorBoundary extends React.Component<
     console.error('ErrorBoundary caught:', error);
   }
 
+  private handleHardRefresh = async () => {
+    try {
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+      if ('caches' in window) {
+        const keys = await window.caches.keys();
+        await Promise.all(keys.map((k) => window.caches.delete(k)));
+      }
+    } catch {
+      // Ignore cleanup errors and reload anyway
+    }
+    window.location.reload();
+  };
+
   render() {
     if (this.state.hasError) {
       return (
@@ -52,14 +68,23 @@ export class ErrorBoundary extends React.Component<
             <p className="text-sm text-slate-600 leading-relaxed mb-5">
               {this.state.message}
             </p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 transition-colors"
-            >
-              <RotateCcw className="w-4 h-4" />
-              Recarregar aplicativo
-            </button>
+            <div className="space-y-2">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-medium text-white hover:bg-slate-800 transition-colors"
+              >
+                <RotateCcw className="w-4 h-4" />
+                Recarregar aplicativo
+              </button>
+              <button
+                type="button"
+                onClick={() => void this.handleHardRefresh()}
+                className="w-full min-h-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 transition-colors"
+              >
+                Limpar cache e atualizar versão
+              </button>
+            </div>
           </div>
         </div>
       );
