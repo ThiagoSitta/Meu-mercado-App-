@@ -1,7 +1,7 @@
 import React from 'react';
 import { Check, X } from 'lucide-react';
 
-export const APP_VERSION = '1.0';
+export const APP_VERSION = '2.0';
 export const APP_RELEASE_DATE = 'Dezembro 2026';
 
 interface Props {
@@ -9,11 +9,39 @@ interface Props {
   onClose: () => void;
 }
 
-const RELEASE_HIGHLIGHTS: Array<{ title: string; detail: string }> = [
+const V2_HIGHLIGHTS: Array<{ title: string; detail: string }> = [
   {
-    title: 'Listas de compras com cálculo automático',
+    title: 'Lista planejada separada de compra efetivada + De → Para com Nota XML/PDF',
     detail:
-      'Monte listas por supermercado selecionando itens já cadastrados ou incluindo novos produtos com subtotal em tempo real.',
+      'Crie listas sem precisar definir o supermercado antes; depois, suba o XML ou PDF da nota fiscal para conferir item a item (De → Para) e só então efetivar a compra real no Dashboard e nas médias.',
+  },
+  {
+    title: 'Previsão financeira e valor médio nas listas de compras',
+    detail:
+      'Ao montar sua lista, o sistema exibe a previsão total pela média histórica e o valor médio individual de cada item — alertando na hora da baixa se o preço na prateleira está abaixo, dentro ou acima da média.',
+  },
+  {
+    title: 'Nova aba "Valor médio produtos" com comparativo entre supermercados',
+    detail:
+      'Visualize a média geral consolidada de cada produto comprado em diferentes supermercados e descubra em qual mercado ele costuma sair mais barato.',
+  },
+  {
+    title: 'Fracionamento automático de pacotes (PCT)',
+    detail:
+      'Ao selecionar PCT no cadastro de itens, informe quantas unidades vêm no pacote para dividir automaticamente o valor total e acompanhar a média individual por unidade.',
+  },
+  {
+    title: 'Cadastro de Categorias e enriquecimento automático',
+    detail:
+      'Gerencie suas categorias (criar, editar e excluir), cadastre categorias direto no item e busque EAN, fabricante e fotos padrão automaticamente via Bluesoft Cosmos e Google.',
+  },
+];
+
+const V1_HIGHLIGHTS: Array<{ title: string; detail: string }> = [
+  {
+    title: 'Listas de compras com itens por unidade e por peso (kg)',
+    detail:
+      'Separação automática entre unidades e itens precificados por peso, com subtotal e controle do carrinho em tempo real.',
   },
   {
     title: 'Leitura de cupom fiscal (XML, PDF e foto)',
@@ -21,24 +49,9 @@ const RELEASE_HIGHLIGHTS: Array<{ title: string; detail: string }> = [
       'Importação automática de NFC-e/SAT e PDFs extraindo supermercado, CNPJ, endereço, itens, códigos EAN e valores unitários.',
   },
   {
-    title: 'Cadastro de Itens com miniatura e EAN',
+    title: 'Dashboard comparativo, voz, família e modo PWA',
     detail:
-      'Atualize fotos em miniatura e o código de barras do fabricante para garantir identificação exata do mesmo produto em compras futuras.',
-  },
-  {
-    title: 'Cadastro de Supermercados',
-    detail:
-      'Preenchimento automático a partir das notas fiscais com edição livre de nome fantasia, razão social, CNPJ, endereço e observações.',
-  },
-  {
-    title: 'Dashboard comparativo das últimas compras',
-    detail:
-      'Evolução de gastos por supermercado e variação percentual de preço dos mesmos produtos identificados por EAN ou descrição.',
-  },
-  {
-    title: 'Voz, família em tempo real e modo PWA',
-    detail:
-      'Comandos de voz (microfone, Google Home e Alexa), sincronização familiar por código de convite e instalação no celular Android.',
+      'Evolução de gastos por supermercado, comandos de voz (microfone, Google Home e Alexa), sincronização familiar em tempo real e instalação no celular.',
   },
 ];
 
@@ -75,18 +88,40 @@ export const VersionNotesModal: React.FC<Props> = ({ open, onClose }) => {
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-6 py-5 space-y-3.5">
-          {RELEASE_HIGHLIGHTS.map((item) => (
-            <div key={item.title} className="flex items-start gap-3">
-              <span className="mt-0.5 w-5 h-5 rounded-md bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
-                <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-              </span>
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-slate-900">{item.title}</div>
-                <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">{item.detail}</p>
-              </div>
+        <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
+          <div className="space-y-3.5">
+            <div className="text-xs font-semibold uppercase tracking-wider text-emerald-700">
+              Novidades da Versão 2.0
             </div>
-          ))}
+            {V2_HIGHLIGHTS.map((item) => (
+              <div key={item.title} className="flex items-start gap-3">
+                <span className="mt-0.5 w-5 h-5 rounded-md bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                  <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-slate-900">{item.title}</div>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">{item.detail}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="pt-4 border-t border-slate-100 space-y-3">
+            <div className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Base da Versão 1.0
+            </div>
+            {V1_HIGHLIGHTS.map((item) => (
+              <div key={item.title} className="flex items-start gap-3">
+                <span className="mt-0.5 w-5 h-5 rounded-md bg-slate-100 text-slate-500 flex items-center justify-center shrink-0">
+                  <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-slate-800">{item.title}</div>
+                  <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">{item.detail}</p>
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
 
         <div className="px-6 py-4 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between gap-3">

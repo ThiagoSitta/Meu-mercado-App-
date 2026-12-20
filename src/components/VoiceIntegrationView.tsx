@@ -11,7 +11,15 @@ import {
   Volume2,
 } from 'lucide-react';
 import type { Household, ItemUnit, ShoppingList } from '../types';
-import { formatBRL, formatQty, normalizeUnit, roundMoney, roundQty } from '../utils/format';
+import {
+  formatBRL,
+  formatQty,
+  isUndefinedSupermarket,
+  normalizeUnit,
+  roundMoney,
+  roundQty,
+} from '../utils/format';
+import { parseVoicePhraseLocal } from '../utils/catalogMatcher';
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -144,36 +152,56 @@ export const VoiceIntegrationView: React.FC<Props> = ({
     setFeedback(null);
 
     try {
-      const res = await fetch('/api/parse-voice', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phrase: text }),
-      });
-      const data = (await res.json()) as {
-        error?: string;
-        items?: Array<{ description: string; quantity: number; unit: string; unitPrice: number }>;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || 'Erro ao interpretar comando de voz.');
+      let parsed: Array<{
+        description: string;
+        quantity: number;
+        unit: ItemUnit;
+        unitPrice: number;
+      }> = [];
+
+      try {
+        const res = await fetch('/api/parse-voice', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phrase: text }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            items?: Array<{
+              description: string;
+              quantity: number;
+              unit: string;
+              unitPrice: number;
+            }>;
+          };
+          parsed = (data.items || []).map((i) => ({
+            description: i.description,
+            quantity: roundQty(i.quantity),
+            unit: normalizeUnit(i.unit),
+            unitPrice: roundMoney(i.unitPrice),
+          }));
+        }
+      } catch {
+        // Fallback to local parser when offline or API unavailable
       }
 
-      const parsed = (data.items || []).map((i) => ({
-        description: i.description,
-        quantity: roundQty(i.quantity),
-        unit: normalizeUnit(i.unit),
-        unitPrice: roundMoney(i.unitPrice),
-      }));
+      if (parsed.length === 0) {
+        parsed = parseVoicePhraseLocal(text);
+      }
 
       if (parsed.length === 0) {
-        setError('Nenhum item de mercado foi identificado nessa frase. Ex: "Adicionar 2 litros de leite a 5,49".');
+        setError('Nenhum item de mercado foi identificado nessa frase. Ex: "2 litros de leite e arroz 5kg".');
         return;
       }
 
       await onAddParsedItems(parsed);
       setLastItems(parsed);
       setPhrase('');
+      const marketLabel = isUndefinedSupermarket(activeList.supermarket)
+        ? 'Mercado a definir'
+        : activeList.supermarket;
       setFeedback(
-        `${parsed.length} ${parsed.length === 1 ? 'item adicionado' : 'itens adicionados'} em "${activeList.title}" (${activeList.supermarket}).`,
+        `${parsed.length} ${parsed.length === 1 ? 'item incluído direto' : 'itens incluídos direto'} em "${activeList.title}" (${marketLabel}). Itens do cadastro usam foto e média; itens novos entram para completar depois.`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao processar comando.');
@@ -265,7 +293,11 @@ export const VoiceIntegrationView: React.FC<Props> = ({
               Destino atual:{' '}
               <strong className="text-slate-800">
                 {activeList
-                  ? `${activeList.title} (${activeList.supermarket})`
+                  ? `${activeList.title} (${
+                      isUndefinedSupermarket(activeList.supermarket)
+                        ? 'Mercado a definir'
+                        : activeList.supermarket
+                    })`
                   : 'Nenhuma lista em andamento'}
               </strong>
             </p>

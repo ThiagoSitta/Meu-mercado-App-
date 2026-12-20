@@ -188,3 +188,11 @@ export function getProductMatchKey(input: { ean?: string; normalizedKey: string 
   return `name:${input.normalizedKey}`;
 }
 
+export const UNDEFINED_SUPERMARKET_LABEL = 'A definir';
+
+export function isUndefinedSupermarket(name?: string | null): boolean {
+  const clean = (name ?? '').trim().toLowerCase();
+  return !clean || clean === 'a definir' || clean === 'sem supermercado';
+}
+
+

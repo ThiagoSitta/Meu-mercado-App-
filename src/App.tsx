@@ -42,6 +42,7 @@ import { ITEM_CATEGORIES } from './types';
 import {
   addItemToActiveList,
   addManyItemsToActiveList,
+  addManyItemsToActiveListWithIds,
   createCatalogItem,
   createCategory,
   createFamilyInvite,
@@ -51,6 +52,7 @@ import {
   deleteCatalogItem,
   deleteCategory,
   deleteItemFromList,
+  deleteManyItemsFromList,
   deleteShoppingListAndItems,
   deleteSupermarket,
   ensureUserAndHousehold,
@@ -58,6 +60,7 @@ import {
   joinFamilyByInviteCode,
   loadSampleFourPurchases,
   readLocalPackQuantities,
+  reconcileAndFinalizeShoppingList,
   regenerateHouseholdVoiceKey,
   removeFamilyMember,
   renameHousehold,
@@ -88,11 +91,14 @@ import { MarketBackdrop } from './components/MarketBackdrop';
 import { APP_VERSION, VersionNotesModal } from './components/VersionNotesModal';
 import {
   generateSafeId,
+  isUndefinedSupermarket,
   normalizeCategoryName,
   normalizeEan,
   normalizeSupermarketName,
 } from './utils/format';
 import { lookupManufacturerByEan } from './utils/productPhoto';
+import { buildProductAverageLookup } from './utils/productAverages';
+import { resolveVoiceItemsWithCatalog } from './utils/catalogMatcher';
 
 function isPermissionDeniedError(err: unknown): boolean {
   const code =
@@ -468,6 +474,17 @@ export default function App() {
     return allItems.filter((i) => i.listId === selectedList.id);
   }, [allItems, selectedList]);
 
+  // Only completed (efetivadas) purchases feed Dashboard, Product Averages, and Supermarket history
+  const completedLists = useMemo(
+    () => lists.filter((l) => l.status === 'completed'),
+    [lists],
+  );
+
+  const completedItems = useMemo(() => {
+    const completedIds = new Set(completedLists.map((l) => l.id));
+    return allItems.filter((i) => completedIds.has(i.listId));
+  }, [allItems, completedLists]);
+
   const effectiveCatalogItems = useMemo(() => {
     if (!activeHouseholdId) return catalogItems;
     const localPackMap = readLocalPackQuantities(activeHouseholdId);
@@ -513,6 +530,11 @@ export default function App() {
 
   const isOwner = Boolean(household && uid && household.ownerId === uid);
 
+  const voiceAverageLookup = useMemo(
+    () => buildProductAverageLookup(completedItems, completedLists, effectiveCatalogItems),
+    [completedItems, completedLists, effectiveCatalogItems],
+  );
+
   // Sync queued Google Home / Alexa webhook commands into the active editable list
   const syncVoiceQueue = useCallback(async (): Promise<number> => {
     if (!household?.voiceWebhookKey || !activeHouseholdId || !uid || !profile) return 0;
@@ -534,15 +556,27 @@ export default function App() {
       const flatItems = (data.entries || []).flatMap((e) => e.items || []);
       if (flatItems.length === 0) return 0;
 
+      const resolved = resolveVoiceItemsWithCatalog(
+        flatItems,
+        effectiveCatalogItems,
+        voiceAverageLookup,
+      );
       const existingForTarget = allItems.filter((i) => i.listId === targetList.id);
       const added = await addManyItemsToActiveList(
         activeHouseholdId,
         targetList,
         uid,
         `${profile.displayName} (Voz)`,
-        flatItems,
+        resolved.map((r) => ({
+          description: r.description,
+          ean: r.ean,
+          quantity: r.quantity,
+          unit: r.unit,
+          unitPrice: r.unitPrice,
+          photoThumb: r.photoThumb,
+        })),
         existingForTarget,
-        catalogItems,
+        effectiveCatalogItems,
       );
       if (added > 0) {
         showToast(`${added} item(ns) recebidos por comando de voz.`);
@@ -558,7 +592,8 @@ export default function App() {
     profile,
     activeEditableList,
     allItems,
-    catalogItems,
+    effectiveCatalogItems,
+    voiceAverageLookup,
     showToast,
   ]);
 
@@ -1342,7 +1377,8 @@ export default function App() {
               selectedListId={selectedList?.id ?? null}
               onSelectList={setSelectedListId}
               items={selectedListItems}
-              catalogItems={catalogItems}
+              allItems={allItems}
+              catalogItems={effectiveCatalogItems}
               categoryOptions={categoryOptions}
               registeredSupermarkets={supermarkets}
               loadingItems={loadingData}
@@ -1353,24 +1389,91 @@ export default function App() {
               onCreateList={async (input) => {
                 if (!activeHouseholdId || !uid) return;
                 const id = await createShoppingList(activeHouseholdId, uid, input);
-                await upsertSupermarketFromReceipt(activeHouseholdId, uid, supermarkets, {
-                  name: input.supermarket,
-                });
+                if (!isUndefinedSupermarket(input.supermarket)) {
+                  await upsertSupermarketFromReceipt(activeHouseholdId, uid, supermarkets, {
+                    name: input.supermarket,
+                  });
+                }
                 setSelectedListId(id);
                 showToast(`Lista "${input.title}" criada.`);
               }}
               onUpdateListDetails={async (listId, input) => {
                 if (!activeHouseholdId || !uid) return;
                 await updateShoppingListDetails(activeHouseholdId, listId, input);
-                await upsertSupermarketFromReceipt(activeHouseholdId, uid, supermarkets, {
-                  name: input.supermarket,
-                });
-                showToast('Detalhes da compra atualizados.');
+                if (!isUndefinedSupermarket(input.supermarket)) {
+                  await upsertSupermarketFromReceipt(activeHouseholdId, uid, supermarkets, {
+                    name: input.supermarket,
+                  });
+                }
+                showToast('Detalhes da lista atualizados.');
               }}
-              onFinalizeList={async (listId) => {
-                if (!activeHouseholdId) return;
-                await finalizeShoppingList(activeHouseholdId, listId, selectedListItems);
-                showToast('Compra finalizada e registrada no Dashboard!');
+              onFinalizeList={async (listId, finalMeta) => {
+                if (!activeHouseholdId || !uid) return;
+                await finalizeShoppingList(
+                  activeHouseholdId,
+                  listId,
+                  selectedListItems,
+                  finalMeta,
+                );
+                const effectiveMarket = finalMeta?.supermarket || selectedList?.supermarket || '';
+                if (!isUndefinedSupermarket(effectiveMarket)) {
+                  await upsertSupermarketFromReceipt(activeHouseholdId, uid, supermarkets, {
+                    name: effectiveMarket,
+                  });
+                }
+                await upsertCatalogItemsFromEntries(
+                  activeHouseholdId,
+                  uid,
+                  effectiveCatalogItems,
+                  selectedListItems.map((i) => ({
+                    description: i.description,
+                    ean: i.ean,
+                    unit: i.unit,
+                    unitPrice: i.unitPrice,
+                    photoThumb: i.photoThumb,
+                  })),
+                );
+                showToast('Compra efetivada e registrada no Dashboard e nas médias!');
+              }}
+              onReconcileWithReceipt={async (list, payload) => {
+                if (!activeHouseholdId || !uid) return;
+                await reconcileAndFinalizeShoppingList(
+                  activeHouseholdId,
+                  list,
+                  uid,
+                  profile.displayName,
+                  {
+                    title: payload.title,
+                    supermarket: payload.supermarket,
+                    purchaseDate: payload.purchaseDate,
+                    items: payload.items,
+                  },
+                  selectedListItems,
+                  effectiveCatalogItems,
+                );
+                if (!isUndefinedSupermarket(payload.supermarket)) {
+                  await upsertSupermarketFromReceipt(
+                    activeHouseholdId,
+                    uid,
+                    supermarkets,
+                    payload.supermarketMeta ?? { name: payload.supermarket },
+                  );
+                }
+                await upsertCatalogItemsFromEntries(
+                  activeHouseholdId,
+                  uid,
+                  effectiveCatalogItems,
+                  payload.items.map((i) => ({
+                    description: i.description,
+                    ean: i.ean,
+                    unit: i.unit,
+                    unitPrice: i.unitPrice,
+                    photoThumb: i.photoThumb,
+                  })),
+                );
+                showToast(
+                  `Compra conferida e efetivada em ${payload.supermarket} com ${payload.items.length} itens!`,
+                );
               }}
               onDeleteList={async (listId) => {
                 if (!activeHouseholdId) return;
@@ -1386,12 +1489,15 @@ export default function App() {
                   profile.displayName,
                   input,
                   selectedListItems,
-                  catalogItems,
+                  effectiveCatalogItems,
                 );
+                if (input.saveToCatalog === false) {
+                  return;
+                }
                 const cleanEan = normalizeEan(input.ean);
-                let resolvedBrand = '';
-                if (/^\d{8,14}$/.test(cleanEan)) {
-                  const existingCat = catalogItems.find((c) => c.ean === cleanEan);
+                let resolvedBrand = (input.brand || '').trim();
+                if (!resolvedBrand && /^\d{8,14}$/.test(cleanEan)) {
+                  const existingCat = effectiveCatalogItems.find((c) => c.ean === cleanEan);
                   if (!existingCat?.brand.trim()) {
                     const res = await lookupManufacturerByEan(cleanEan, input.description);
                     if (res.brand) resolvedBrand = res.brand;
@@ -1400,12 +1506,24 @@ export default function App() {
                 await upsertCatalogItemsFromEntries(
                   activeHouseholdId,
                   uid,
-                  catalogItems,
+                  effectiveCatalogItems,
                   [{ ...input, brand: resolvedBrand || undefined }],
                   {
                     overwritePhotoWithIncoming: Boolean(input.photoThumb),
                     allListItems: allItems,
                   },
+                );
+              }}
+              onAddVoiceItems={async (voiceItems) => {
+                if (!activeHouseholdId || !uid || !selectedList) return [];
+                return addManyItemsToActiveListWithIds(
+                  activeHouseholdId,
+                  selectedList,
+                  uid,
+                  `${profile.displayName} (Voz)`,
+                  voiceItems,
+                  selectedListItems,
+                  effectiveCatalogItems,
                 );
               }}
               onUpdateItem={async (item, updates, options) => {
@@ -1420,7 +1538,7 @@ export default function App() {
                 const cleanEan = normalizeEan(updates.ean);
                 let resolvedBrand = updates.brand || '';
                 if (!resolvedBrand && /^\d{8,14}$/.test(cleanEan)) {
-                  const existingCat = catalogItems.find((c) => c.ean === cleanEan);
+                  const existingCat = effectiveCatalogItems.find((c) => c.ean === cleanEan);
                   if (!existingCat?.brand.trim()) {
                     const res = await lookupManufacturerByEan(cleanEan, updates.description);
                     if (res.brand) resolvedBrand = res.brand;
@@ -1431,7 +1549,7 @@ export default function App() {
                 await upsertCatalogItemsFromEntries(
                   activeHouseholdId,
                   uid,
-                  catalogItems,
+                  effectiveCatalogItems,
                   [{ ...updates, brand: resolvedBrand || undefined }],
                   {
                     overwritePhotoWithIncoming: photoWasSet,
@@ -1449,6 +1567,16 @@ export default function App() {
               onDeleteItem={async (itemId) => {
                 if (!activeHouseholdId || !selectedList) return;
                 await deleteItemFromList(activeHouseholdId, selectedList, itemId, selectedListItems);
+              }}
+              onDeleteItems={async (itemIds) => {
+                if (!activeHouseholdId || !selectedList || itemIds.length === 0) return;
+                await deleteManyItemsFromList(
+                  activeHouseholdId,
+                  selectedList,
+                  itemIds,
+                  selectedListItems,
+                );
+                showToast('Inclusão por voz desfeita.');
               }}
               onOpenImportModal={() => setImportModalOpen(true)}
               onLoadDemoPurchases={handleLoadDemo}
@@ -1570,7 +1698,7 @@ export default function App() {
           {activeTab === 'supermarkets' && (
             <SupermarketsView
               supermarkets={supermarkets}
-              lists={lists}
+              lists={completedLists}
               loading={loadingData}
               onSwitchTab={(tab) => setActiveTab(tab)}
               onCreateSupermarket={async (input) => {
@@ -1592,9 +1720,9 @@ export default function App() {
                 if (!activeHouseholdId || !uid) return 0;
                 const seen = new Set<string>(supermarkets.map((s) => s.normalizedName));
                 let added = 0;
-                for (const l of lists) {
+                for (const l of completedLists) {
                   const clean = l.supermarket.trim();
-                  if (!clean) continue;
+                  if (!clean || isUndefinedSupermarket(clean)) continue;
                   const norm = normalizeSupermarketName(clean);
                   if (seen.has(norm)) continue;
                   seen.add(norm);
@@ -1605,8 +1733,8 @@ export default function App() {
                 }
                 showToast(
                   added > 0
-                    ? `${added} supermercado(s) importado(s) das compras.`
-                    : 'Todos os supermercados das compras já estão cadastrados.',
+                    ? `${added} supermercado(s) importado(s) das compras efetivadas.`
+                    : 'Todos os supermercados das compras efetivadas já estão cadastrados.',
                 );
                 return added;
               }}
@@ -1615,8 +1743,8 @@ export default function App() {
 
           {activeTab === 'dashboard' && (
             <DashboardView
-              lists={lists}
-              allItems={allItems}
+              lists={completedLists}
+              allItems={completedItems}
               catalogItems={effectiveCatalogItems}
               loading={loadingData}
               onSwitchTab={(tab) => setActiveTab(tab)}
@@ -1627,8 +1755,8 @@ export default function App() {
 
           {activeTab === 'averages' && (
             <ProductAveragesView
-              lists={lists}
-              allItems={allItems}
+              lists={completedLists}
+              allItems={completedItems}
               catalogItems={effectiveCatalogItems}
               categoryOptions={categoryOptions}
               loading={loadingData}
@@ -1683,6 +1811,11 @@ export default function App() {
               activeList={activeEditableList}
               onAddParsedItems={async (items) => {
                 if (!activeHouseholdId || !uid || !activeEditableList) return;
+                const resolved = resolveVoiceItemsWithCatalog(
+                  items,
+                  effectiveCatalogItems,
+                  voiceAverageLookup,
+                );
                 const currentTargetItems = allItems.filter(
                   (i) => i.listId === activeEditableList.id,
                 );
@@ -1690,10 +1823,17 @@ export default function App() {
                   activeHouseholdId,
                   activeEditableList,
                   uid,
-                  profile.displayName,
-                  items,
+                  `${profile.displayName} (Voz)`,
+                  resolved.map((r) => ({
+                    description: r.description,
+                    ean: r.ean,
+                    quantity: r.quantity,
+                    unit: r.unit,
+                    unitPrice: r.unitPrice,
+                    photoThumb: r.photoThumb,
+                  })),
                   currentTargetItems,
-                  catalogItems,
+                  effectiveCatalogItems,
                 );
               }}
               onRegenerateVoiceKey={async () => {

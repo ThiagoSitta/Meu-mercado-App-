@@ -43,7 +43,9 @@ import {
   roundMoney,
   roundQty,
   sanitizeCnpj,
+  UNDEFINED_SUPERMARKET_LABEL,
 } from '../utils/format';
+import { findBestCatalogMatchForVoice } from '../utils/catalogMatcher';
 
 function computeTotals(items: Array<{ quantity: number; unitPrice: number }>) {
   const itemCount = items.length;
@@ -305,7 +307,7 @@ export async function createShoppingList(
     await setDoc(doc(db, 'households', householdId, 'lists', listId), {
       householdId,
       title: input.title.trim().slice(0, 100) || 'Lista de Mercado',
-      supermarket: input.supermarket.trim().slice(0, 80) || 'Supermercado',
+      supermarket: input.supermarket.trim().slice(0, 80) || UNDEFINED_SUPERMARKET_LABEL,
       purchaseDate: input.purchaseDate,
       status: input.status ?? 'active',
       source: input.source ?? 'manual',
@@ -428,8 +430,8 @@ export async function updateShoppingListDetails(
   const path = `households/${householdId}/lists/${listId}`;
   try {
     await updateDoc(doc(db, 'households', householdId, 'lists', listId), {
-      title: updates.title.trim().slice(0, 100),
-      supermarket: updates.supermarket.trim().slice(0, 80),
+      title: updates.title.trim().slice(0, 100) || 'Lista de Mercado',
+      supermarket: updates.supermarket.trim().slice(0, 80) || UNDEFINED_SUPERMARKET_LABEL,
       purchaseDate: updates.purchaseDate,
       updatedAt: serverTimestamp(),
     });
@@ -442,11 +444,21 @@ export async function finalizeShoppingList(
   householdId: string,
   listId: string,
   currentItems: ShoppingItem[],
+  finalMeta?: { title: string; supermarket: string; purchaseDate: string },
 ): Promise<void> {
   const path = `households/${householdId}/lists/${listId}`;
+  const listRef = doc(db, 'households', householdId, 'lists', listId);
   const totals = computeTotals(currentItems);
   try {
-    await updateDoc(doc(db, 'households', householdId, 'lists', listId), {
+    if (finalMeta) {
+      await updateDoc(listRef, {
+        title: finalMeta.title.trim().slice(0, 100) || 'Compra Efetivada',
+        supermarket: finalMeta.supermarket.trim().slice(0, 80) || 'Supermercado',
+        purchaseDate: finalMeta.purchaseDate,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await updateDoc(listRef, {
       status: 'completed',
       itemCount: totals.itemCount,
       totalQuantity: totals.totalQuantity,
@@ -455,6 +467,146 @@ export async function finalizeShoppingList(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function reconcileAndFinalizeShoppingList(
+  householdId: string,
+  list: ShoppingList,
+  uid: string,
+  userName: string,
+  reconciliation: {
+    title: string;
+    supermarket: string;
+    purchaseDate: string;
+    items: DraftReceiptItem[];
+  },
+  existingPlannedItems: ShoppingItem[],
+  existingCatalog: CatalogItem[] = [],
+): Promise<void> {
+  const path = `households/${householdId}/lists/${list.id}`;
+  const listRef = doc(db, 'households', householdId, 'lists', list.id);
+  const cleanUserName = (userName || 'Usuário').trim().slice(0, 80) || 'Usuário';
+
+  const catalogByEan = new Map<string, CatalogItem>();
+  const catalogByName = new Map<string, CatalogItem>();
+  existingCatalog.forEach((c) => {
+    if (c.ean) catalogByEan.set(c.ean, c);
+    catalogByName.set(c.normalizedKey, c);
+  });
+
+  const plannedPhotoByEan = new Map<string, string>();
+  const plannedPhotoByKey = new Map<string, string>();
+  existingPlannedItems.forEach((p) => {
+    if (p.photoThumb) {
+      if (p.ean) plannedPhotoByEan.set(p.ean, p.photoThumb);
+      plannedPhotoByKey.set(p.normalizedKey, p.photoThumb);
+    }
+  });
+
+  const normalizedItems = reconciliation.items
+    .map((d) => {
+      const description = d.description.trim().slice(0, 120);
+      const normalizedKey = normalizeProductKey(description);
+      const ean = normalizeEan(d.ean);
+      const matchedCatalog =
+        (ean ? catalogByEan.get(ean) : undefined) ?? catalogByName.get(normalizedKey);
+      const finalEan = ean || matchedCatalog?.ean || '';
+      const finalPhoto = (
+        d.photoThumb ||
+        matchedCatalog?.photoThumb ||
+        (finalEan ? plannedPhotoByEan.get(finalEan) : undefined) ||
+        plannedPhotoByKey.get(normalizedKey) ||
+        ''
+      ).slice(0, 25000);
+      const quantity = roundQty(d.quantity);
+      const unitPrice = roundMoney(d.unitPrice);
+      const totalPrice = roundMoney(quantity * unitPrice);
+      return {
+        description,
+        normalizedKey,
+        ean: finalEan,
+        quantity,
+        unit: normalizeUnit(d.unit),
+        unitPrice,
+        totalPrice,
+        photoThumb: finalPhoto,
+      };
+    })
+    .filter((i) => i.description.length > 0);
+
+  const totals = computeTotals(normalizedItems);
+
+  try {
+    // Step 1: Update supermarket, title & date while list is still 'active' (matches security rule)
+    await updateDoc(listRef, {
+      title: reconciliation.title.trim().slice(0, 100) || list.title,
+      supermarket: reconciliation.supermarket.trim().slice(0, 80) || 'Supermercado',
+      purchaseDate: reconciliation.purchaseDate || list.purchaseDate,
+      updatedAt: serverTimestamp(),
+    });
+
+    // Step 2: Replace planned items with confirmed receipt items & mark list 'completed'
+    const allOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+
+    for (const oldItem of existingPlannedItems) {
+      allOps.push((b) => {
+        b.delete(doc(db, 'households', householdId, 'items', oldItem.id));
+      });
+    }
+
+    for (const item of normalizedItems.slice(0, 350)) {
+      const itemId = generateSafeId('itm');
+      allOps.push((b) => {
+        b.set(doc(db, 'households', householdId, 'items', itemId), {
+          householdId,
+          listId: list.id,
+          description: item.description,
+          normalizedKey: item.normalizedKey,
+          ean: item.ean,
+          quantity: item.quantity,
+          unit: item.unit,
+          unitPrice: item.unitPrice,
+          totalPrice: item.totalPrice,
+          checked: true,
+          photoThumb: item.photoThumb,
+          addedBy: uid,
+          addedByName: cleanUserName,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      });
+    }
+
+    const CHUNK_SIZE = 420;
+    for (let i = 0; i < allOps.length; i += CHUNK_SIZE) {
+      const chunk = allOps.slice(i, i + CHUNK_SIZE);
+      const isLastChunk = i + CHUNK_SIZE >= allOps.length;
+      const batch = writeBatch(db);
+      chunk.forEach((op) => op(batch));
+      if (isLastChunk) {
+        batch.update(listRef, {
+          status: 'completed',
+          itemCount: totals.itemCount,
+          totalQuantity: totals.totalQuantity,
+          totalAmount: totals.totalAmount,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+
+    if (allOps.length === 0) {
+      await updateDoc(listRef, {
+        status: 'completed',
+        itemCount: 0,
+        totalQuantity: 0,
+        totalAmount: 0,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
@@ -547,7 +699,7 @@ export async function addItemToActiveList(
   }
 }
 
-export async function addManyItemsToActiveList(
+export async function addManyItemsToActiveListWithIds(
   householdId: string,
   list: ShoppingList,
   uid: string,
@@ -562,7 +714,7 @@ export async function addManyItemsToActiveList(
   }>,
   existingItems: ShoppingItem[],
   existingCatalog: CatalogItem[] = [],
-): Promise<number> {
+): Promise<string[]> {
   const path = `households/${householdId}/items`;
   const catalogByEan = new Map<string, CatalogItem>();
   const catalogByKey = new Map<string, CatalogItem>();
@@ -573,31 +725,49 @@ export async function addManyItemsToActiveList(
 
   const clean = newItems
     .map((i) => {
-      const description = i.description.trim().slice(0, 120);
-      const normalizedKey = normalizeProductKey(description);
+      const rawDesc = i.description.trim().slice(0, 120);
+      const rawKey = normalizeProductKey(rawDesc);
       const incomingEan = normalizeEan(i.ean);
       const matchedCatalog =
-        (incomingEan ? catalogByEan.get(incomingEan) : undefined) ?? catalogByKey.get(normalizedKey);
+        (incomingEan ? catalogByEan.get(incomingEan) : undefined) ??
+        catalogByKey.get(rawKey) ??
+        findBestCatalogMatchForVoice(rawDesc, existingCatalog);
+
+      const finalDescription = matchedCatalog ? matchedCatalog.description : rawDesc;
+      const finalKey = normalizeProductKey(finalDescription);
+      const incomingUnit = normalizeUnit(i.unit);
+      const finalUnit: ItemUnit =
+        matchedCatalog && incomingUnit === 'un' ? matchedCatalog.defaultUnit : incomingUnit;
+      const incomingPrice = roundMoney(i.unitPrice);
+      const finalPrice =
+        incomingPrice > 0
+          ? incomingPrice
+          : matchedCatalog && matchedCatalog.lastUnitPrice > 0
+            ? roundMoney(matchedCatalog.lastUnitPrice)
+            : 0;
+
       return {
-        description,
-        normalizedKey,
+        description: finalDescription,
+        normalizedKey: finalKey,
         ean: incomingEan || matchedCatalog?.ean || '',
         quantity: roundQty(i.quantity),
-        unit: normalizeUnit(i.unit),
-        unitPrice: roundMoney(i.unitPrice),
+        unit: finalUnit,
+        unitPrice: finalPrice,
         photoThumb: (i.photoThumb || matchedCatalog?.photoThumb || '').slice(0, 25000),
       };
     })
     .filter((i) => i.description.length > 0);
 
-  if (clean.length === 0) return 0;
+  if (clean.length === 0) return [];
 
   const totals = computeTotals([...existingItems, ...clean]);
+  const createdIds: string[] = [];
 
   try {
     const batch = writeBatch(db);
     for (const item of clean.slice(0, 300)) {
       const itemId = generateSafeId('itm');
+      createdIds.push(itemId);
       batch.set(doc(db, 'households', householdId, 'items', itemId), {
         householdId,
         listId: list.id,
@@ -627,10 +797,38 @@ export async function addManyItemsToActiveList(
     }
 
     await batch.commit();
-    return clean.length;
+    return createdIds;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+}
+
+export async function addManyItemsToActiveList(
+  householdId: string,
+  list: ShoppingList,
+  uid: string,
+  userName: string,
+  newItems: Array<{
+    description: string;
+    ean?: string;
+    quantity: number;
+    unit: ItemUnit;
+    unitPrice: number;
+    photoThumb?: string;
+  }>,
+  existingItems: ShoppingItem[],
+  existingCatalog: CatalogItem[] = [],
+): Promise<number> {
+  const ids = await addManyItemsToActiveListWithIds(
+    householdId,
+    list,
+    uid,
+    userName,
+    newItems,
+    existingItems,
+    existingCatalog,
+  );
+  return ids.length;
 }
 
 export async function updateItemInList(
@@ -717,6 +915,37 @@ export async function deleteItemFromList(
   try {
     const batch = writeBatch(db);
     batch.delete(doc(db, 'households', householdId, 'items', itemId));
+    if (list.status === 'active') {
+      batch.update(doc(db, 'households', householdId, 'lists', list.id), {
+        itemCount: totals.itemCount,
+        totalQuantity: totals.totalQuantity,
+        totalAmount: totals.totalAmount,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteManyItemsFromList(
+  householdId: string,
+  list: ShoppingList,
+  itemIds: string[],
+  allItems: ShoppingItem[],
+): Promise<void> {
+  if (itemIds.length === 0) return;
+  const idSet = new Set(itemIds);
+  const path = `households/${householdId}/items`;
+  const remaining = allItems.filter((i) => !idSet.has(i.id));
+  const totals = computeTotals(remaining);
+
+  try {
+    const batch = writeBatch(db);
+    for (const id of itemIds) {
+      batch.delete(doc(db, 'households', householdId, 'items', id));
+    }
     if (list.status === 'active') {
       batch.update(doc(db, 'households', householdId, 'lists', list.id), {
         itemCount: totals.itemCount,

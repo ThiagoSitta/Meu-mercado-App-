@@ -21,8 +21,10 @@ import {
   Minus,
   Search,
   Sparkles,
+  Store,
   TrendingDown,
   TrendingUp,
+  Trophy,
 } from 'lucide-react';
 import type { CatalogItem, ShoppingItem, ShoppingList } from '../types';
 import {
@@ -34,6 +36,7 @@ import {
   normalizeEan,
   roundMoney,
 } from '../utils/format';
+import { buildSupermarketPriceRanking } from '../utils/supermarketRanking';
 
 interface Props {
   lists: ShoppingList[];
@@ -83,6 +86,8 @@ export const DashboardView: React.FC<Props> = ({
   const [searchProduct, setSearchProduct] = useState('');
   const [trendFilter, setTrendFilter] = useState<'all' | 'up' | 'down'>('all');
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
+  const [rankingEanOnly, setRankingEanOnly] = useState(false);
+  const [expandedMarketKey, setExpandedMarketKey] = useState<string | null>(null);
   const [seedingDemo, setSeedingDemo] = useState(false);
 
   // Sort lists chronologically (newest first, then slice, then oldest->newest for chart)
@@ -262,6 +267,16 @@ export const DashboardView: React.FC<Props> = ({
 
     return results.sort((a, b) => Math.abs(b.diffPercent) - Math.abs(a.diffPercent));
   }, [allItems, catalogItems, listMap]);
+
+  // Supermarket competitiveness ranking (1st to 10th), matching strictly by EAN first, then description
+  const supermarketRanking = useMemo(
+    () =>
+      buildSupermarketPriceRanking(allItems, lists, catalogItems, {
+        eanOnly: rankingEanOnly,
+        maxRank: 10,
+      }),
+    [allItems, lists, catalogItems, rankingEanOnly],
+  );
 
   const filteredProducts = useMemo(() => {
     const q = searchProduct.trim().toLowerCase();
@@ -464,7 +479,352 @@ export const DashboardView: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Charts row: Last 4+ purchases bar chart + Supermarket average breakdown */}
+      {/* Supermarket Cheapest Ranking (1st to 10th) — Strict EAN -> Description comparison */}
+      <div className="rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs overflow-hidden">
+        <div className="p-5 sm:p-6 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <Trophy className="w-4 h-4 text-emerald-600 shrink-0" />
+              <h3 className="text-base font-semibold text-slate-900">
+                Ranking de supermercados mais baratos (1º ao 10º)
+              </h3>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Compara os mesmos itens comprados em 2+ mercados — primeiro pelo código <strong>EAN</strong> e depois pela <strong>descrição</strong> — para sugerir onde sai mais barato comprar.
+            </p>
+          </div>
+
+          <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-xl self-start shrink-0">
+            <button
+              type="button"
+              onClick={() => setRankingEanOnly(false)}
+              className={`min-h-[34px] px-3 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                !rankingEanOnly ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              EAN → Descrição
+            </button>
+            <button
+              type="button"
+              onClick={() => setRankingEanOnly(true)}
+              className={`min-h-[34px] inline-flex items-center gap-1 px-3 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                rankingEanOnly ? 'bg-white text-emerald-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Barcode className="w-3.5 h-3.5" />
+              Somente EAN
+            </button>
+          </div>
+        </div>
+
+        {supermarketRanking.ranked.length === 0 ? (
+          <div className="p-8 text-center space-y-2">
+            <div className="mx-auto w-11 h-11 rounded-xl bg-slate-100 text-slate-400 flex items-center justify-center">
+              <Store className="w-5 h-5" />
+            </div>
+            <p className="text-sm font-medium text-slate-800">
+              {rankingEanOnly
+                ? 'Nenhum produto com código EAN em comum entre 2 ou mais supermercados ainda.'
+                : 'Ainda não há itens em comum entre 2 ou mais supermercados.'}
+            </p>
+            <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
+              {rankingEanOnly
+                ? 'Alterne para "EAN → Descrição" ou importe notas fiscais XML/PDF com código de barras para comparar exatamente o mesmo produto entre mercados.'
+                : 'Assim que você tiver compras efetivadas em pelo menos 2 supermercados com produtos em comum (mesmo EAN ou descrição), o ranking do 1º ao 10º será calculado automaticamente.'}
+            </p>
+          </div>
+        ) : (
+          <div>
+            {/* Top 1 Recommendation Strip */}
+            {supermarketRanking.ranked[0] && (() => {
+              const leader = supermarketRanking.ranked[0];
+              const leaderCheaper = leader.avgDeltaPct <= -0.1;
+              return (
+                <div className="px-5 sm:px-6 py-4 bg-emerald-50/70 border-b border-emerald-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-emerald-800">
+                      Sugestão nº 1 mais econômica
+                    </div>
+                    <div className="mt-0.5 text-base font-bold text-slate-900 truncate">
+                      1º {leader.supermarket}
+                    </div>
+                    <div className="mt-0.5 text-xs text-slate-600 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                      <span>
+                        {leaderCheaper
+                          ? `Em média ${Math.abs(leader.avgDeltaPct).toFixed(1)}% abaixo da média dos outros mercados`
+                          : 'Melhor desempenho geral nos itens comparados'}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono tabular-nums text-emerald-800 font-medium">
+                        Menor preço em {leader.winsCount}/{leader.comparedItemCount}{' '}
+                        {leader.comparedItemCount === 1 ? 'item' : 'itens'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="text-left sm:text-right shrink-0">
+                    <div className="text-[11px] text-slate-500">Base do ranking</div>
+                    <div className="text-xs font-mono tabular-nums font-semibold text-slate-800 mt-0.5">
+                      {supermarketRanking.totalComparableProducts}{' '}
+                      {supermarketRanking.totalComparableProducts === 1 ? 'produto' : 'produtos'} em comum
+                    </div>
+                    <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                      {supermarketRanking.eanComparableProducts} por EAN ·{' '}
+                      {supermarketRanking.descriptionComparableProducts} por descrição
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Ranked 1º to 10º Rows */}
+            <div className="divide-y divide-slate-100">
+              {supermarketRanking.ranked.map((entry) => {
+                const isExpanded = expandedMarketKey === entry.marketKey;
+                const isCheaper = entry.avgDeltaPct <= -0.5;
+                const isMoreExpensive = entry.avgDeltaPct >= 0.5;
+                // Visual competitiveness bar width (higher bar = cheaper / better rank)
+                const barWidth = Math.max(
+                  14,
+                  Math.min(100, Math.round(58 - entry.avgDeltaPct * 2.4)),
+                );
+
+                return (
+                  <div key={entry.marketKey} className="bg-white">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedMarketKey(isExpanded ? null : entry.marketKey)
+                      }
+                      className="w-full text-left px-5 sm:px-6 py-4 hover:bg-slate-50/70 transition-colors flex flex-col md:flex-row md:items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <div
+                          className={`w-10 h-10 rounded-xl font-mono tabular-nums text-sm font-bold flex items-center justify-center shrink-0 border ${
+                            entry.rank === 1
+                              ? 'bg-emerald-600 border-emerald-600 text-white'
+                              : entry.rank <= 3
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : 'bg-slate-50 border-slate-200 text-slate-700'
+                          }`}
+                        >
+                          {entry.rank}º
+                        </div>
+
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-slate-900 truncate">
+                            {entry.supermarket}
+                          </div>
+                          <div className="mt-0.5 text-xs text-slate-500 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                            <span className="font-mono tabular-nums text-slate-700">
+                              {entry.comparedItemCount}{' '}
+                              {entry.comparedItemCount === 1 ? 'item comparado' : 'itens comparados'}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">
+                              {entry.eanComparedCount} EAN / {entry.descriptionComparedCount} descrição
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {entry.tripsCount} {entry.tripsCount === 1 ? 'compra' : 'compras'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between md:justify-end gap-5 shrink-0">
+                        {/* Subtle Competitiveness Bar */}
+                        <div className="hidden sm:block w-28">
+                          <div className="flex items-center justify-between text-[11px] text-slate-500 mb-1">
+                            <span>Mais barato</span>
+                            <span className="font-mono tabular-nums font-medium text-slate-700">
+                              {entry.winRatePct.toFixed(0)}%
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${
+                                entry.rank === 1
+                                  ? 'bg-emerald-600'
+                                  : isMoreExpensive
+                                    ? 'bg-red-400'
+                                    : 'bg-emerald-400'
+                              }`}
+                              style={{ width: `${barWidth}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="text-left md:text-right min-w-[125px]">
+                          <div
+                            className={`inline-flex items-center gap-1 text-sm font-bold font-mono tabular-nums ${
+                              isCheaper
+                                ? 'text-emerald-700'
+                                : isMoreExpensive
+                                  ? 'text-red-600'
+                                  : 'text-slate-700'
+                            }`}
+                          >
+                            {isCheaper ? (
+                              <TrendingDown className="w-4 h-4 shrink-0" />
+                            ) : isMoreExpensive ? (
+                              <TrendingUp className="w-4 h-4 shrink-0" />
+                            ) : (
+                              <Minus className="w-4 h-4 shrink-0" />
+                            )}
+                            <span>
+                              {entry.avgDeltaPct > 0 ? '+' : ''}
+                              {entry.avgDeltaPct.toFixed(1)}%
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono tabular-nums">
+                            {isCheaper
+                              ? 'abaixo da média'
+                              : isMoreExpensive
+                                ? 'acima da média'
+                                : 'na média geral'}
+                          </div>
+                        </div>
+
+                        <div className="text-right min-w-[96px]">
+                          <div className="text-xs font-semibold font-mono tabular-nums text-slate-900">
+                            {entry.winsCount}/{entry.comparedItemCount}
+                          </div>
+                          <div className="text-[11px] text-slate-500">menores preços</div>
+                        </div>
+
+                        <span className="text-slate-400">
+                          {isExpanded ? (
+                            <ChevronUp className="w-4 h-4" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4" />
+                          )}
+                        </span>
+                      </div>
+                    </button>
+
+                    {/* Expandable Item-by-Item Comparison Table for this Supermarket */}
+                    {isExpanded && (
+                      <div className="px-5 sm:px-6 pb-5 pt-3 bg-slate-50/75 border-t border-slate-100 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                          <span>
+                            Cesta dos {entry.comparedItemCount} itens neste mercado:{' '}
+                            <strong className="font-mono tabular-nums text-slate-900">
+                              {formatBRL(entry.totalComparedBasket)}
+                            </strong>{' '}
+                            vs. média geral{' '}
+                            <strong className="font-mono tabular-nums text-slate-900">
+                              {formatBRL(entry.benchmarkBasket)}
+                            </strong>{' '}
+                            (
+                            <span
+                              className={`font-mono tabular-nums font-semibold ${
+                                entry.basketDiffAmount < -0.01
+                                  ? 'text-emerald-700'
+                                  : entry.basketDiffAmount > 0.01
+                                    ? 'text-red-600'
+                                    : 'text-slate-700'
+                              }`}
+                            >
+                              {entry.basketDiffAmount >= 0 ? '+' : ''}
+                              {formatBRL(entry.basketDiffAmount)}
+                            </span>
+                            )
+                          </span>
+                          <span className="text-[11px] text-slate-500">
+                            Critério: 1º EAN · 2º Descrição normalizada
+                          </span>
+                        </div>
+
+                        <div className="overflow-x-auto rounded-xl border border-slate-200/80 bg-white">
+                          <table className="w-full text-xs">
+                            <thead>
+                              <tr className="text-slate-500 border-b border-slate-200 bg-slate-50/70">
+                                <th className="py-2.5 px-3 text-left font-medium">Produto</th>
+                                <th className="py-2.5 px-3 text-left font-medium">Critério</th>
+                                <th className="py-2.5 px-3 text-right font-medium">Neste mercado</th>
+                                <th className="py-2.5 px-3 text-right font-medium">Média geral</th>
+                                <th className="py-2.5 px-3 text-right font-medium">Menor encontrado</th>
+                                <th className="py-2.5 px-3 text-right font-medium">Diferença</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {entry.items.map((it) => (
+                                <tr key={it.matchKey} className="hover:bg-slate-50/60">
+                                  <td className="py-2.5 px-3">
+                                    <div className="font-medium text-slate-900 max-w-[240px] truncate">
+                                      {it.description}
+                                    </div>
+                                  </td>
+                                  <td className="py-2.5 px-3 whitespace-nowrap">
+                                    {it.matchBasis === 'ean' ? (
+                                      <span className="inline-flex items-center gap-1 font-mono tabular-nums text-emerald-800">
+                                        <Barcode className="w-3 h-3 text-emerald-600 shrink-0" />
+                                        {it.ean}
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-500">Descrição</span>
+                                    )}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
+                                    {formatBRL(it.marketAvgPrice)}/{it.unit}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                                    {formatBRL(it.overallMarketsAvgPrice)}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                                    {it.isCheapest ? (
+                                      <span className="font-semibold text-emerald-700">Este mercado</span>
+                                    ) : (
+                                      <span>
+                                        {formatBRL(it.cheapestPrice)} ({it.cheapestSupermarket})
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold whitespace-nowrap">
+                                    <span
+                                      className={
+                                        it.deltaPct <= -0.5
+                                          ? 'text-emerald-700'
+                                          : it.deltaPct >= 0.5
+                                            ? 'text-red-600'
+                                            : 'text-slate-600'
+                                      }
+                                    >
+                                      {it.deltaPct > 0 ? '+' : ''}
+                                      {it.deltaPct.toFixed(1)}%
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {supermarketRanking.unranked.length > 0 && (
+              <div className="px-5 sm:px-6 py-3 bg-slate-50/70 border-t border-slate-100 text-xs text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="font-medium text-slate-600">Sem itens em comum ainda:</span>
+                {supermarketRanking.unranked.map((u, idx) => (
+                  <React.Fragment key={u.marketKey}>
+                    {idx > 0 && <span aria-hidden="true">·</span>}
+                    <span>
+                      {u.supermarket} ({u.tripsCount} {u.tripsCount === 1 ? 'compra' : 'compras'})
+                    </span>
+                  </React.Fragment>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Charts row: Last 4+ purchases bar chart + Supermarket average receipt spend */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div className="lg:col-span-8 rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs p-5 sm:p-6">
           <div className="flex items-center justify-between gap-2 mb-4">
@@ -514,9 +874,9 @@ export const DashboardView: React.FC<Props> = ({
         </div>
 
         <div className="lg:col-span-4 rounded-2xl bg-white/82 backdrop-blur-md border border-slate-200/80 shadow-xs p-5 sm:p-6">
-          <h3 className="text-sm font-semibold text-slate-900">Média por supermercado</h3>
+          <h3 className="text-sm font-semibold text-slate-900">Gasto médio por ida ao mercado</h3>
           <p className="text-xs text-slate-500 mt-0.5 mb-4">
-            Ordenado do menor gasto médio para o maior
+            Ticket médio das compras no período selecionado
           </p>
 
           <div className="divide-y divide-slate-100">
