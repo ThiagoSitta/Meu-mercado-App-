@@ -40,6 +40,7 @@ interface Props {
     brand?: string;
     category?: string;
     defaultUnit: ItemUnit;
+    packQuantity?: number;
     lastUnitPrice: number;
     photoThumb?: string;
   }) => Promise<void>;
@@ -51,6 +52,7 @@ interface Props {
       brand: string;
       category: string;
       defaultUnit: ItemUnit;
+      packQuantity?: number;
       lastUnitPrice: number;
       photoThumb: string;
     },
@@ -97,6 +99,7 @@ export const CatalogItemsView: React.FC<Props> = ({
   const [brand, setBrand] = useState('');
   const [category, setCategory] = useState('');
   const [defaultUnit, setDefaultUnit] = useState<ItemUnit>('un');
+  const [packQuantity, setPackQuantity] = useState('');
   const [lastUnitPrice, setLastUnitPrice] = useState('');
   const [photoThumb, setPhotoThumb] = useState('');
   const [saving, setSaving] = useState(false);
@@ -270,6 +273,7 @@ export const CatalogItemsView: React.FC<Props> = ({
     setBrand('');
     setCategory(categoryFilter && categoryFilter !== '__none__' ? categoryFilter : '');
     setDefaultUnit('un');
+    setPackQuantity('');
     setLastUnitPrice('');
     setPhotoThumb('');
     setEanLookupHint(null);
@@ -288,6 +292,11 @@ export const CatalogItemsView: React.FC<Props> = ({
     setBrand(item.brand || '');
     setCategory(item.category || '');
     setDefaultUnit(item.defaultUnit);
+    setPackQuantity(
+      item.defaultUnit === 'pct' && item.packQuantity && item.packQuantity >= 1
+        ? String(item.packQuantity)
+        : '',
+    );
     setLastUnitPrice(item.lastUnitPrice > 0 ? String(item.lastUnitPrice) : '');
     setPhotoThumb(item.photoThumb || '');
     setEanLookupHint(null);
@@ -369,6 +378,16 @@ export const CatalogItemsView: React.FC<Props> = ({
       return;
     }
 
+    let parsedPackQty: number | undefined;
+    if (defaultUnit === 'pct' && packQuantity.trim() !== '') {
+      const n = Number.parseInt(packQuantity.trim(), 10);
+      if (!Number.isFinite(n) || n < 1 || n > 10000) {
+        setModalError('Informe uma quantidade válida no pacote (entre 1 e 10.000).');
+        return;
+      }
+      parsedPackQty = n;
+    }
+
     setSaving(true);
     setModalError(null);
     try {
@@ -379,6 +398,7 @@ export const CatalogItemsView: React.FC<Props> = ({
           brand: brand.trim(),
           category: category.trim(),
           defaultUnit,
+          packQuantity: parsedPackQty,
           lastUnitPrice: roundMoney(priceNum),
           photoThumb,
         });
@@ -389,6 +409,7 @@ export const CatalogItemsView: React.FC<Props> = ({
           brand: brand.trim(),
           category: category.trim(),
           defaultUnit,
+          packQuantity: parsedPackQty,
           lastUnitPrice: roundMoney(priceNum),
           photoThumb,
         });
@@ -1187,8 +1208,12 @@ export const CatalogItemsView: React.FC<Props> = ({
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums text-slate-700">
                       {item.lastUnitPrice > 0
-                        ? `${formatBRL(item.lastUnitPrice)} / ${item.defaultUnit}`
-                        : `Unid. padrão: ${item.defaultUnit}`}
+                        ? item.defaultUnit === 'pct' && item.packQuantity && item.packQuantity > 1
+                          ? `${formatBRL(item.lastUnitPrice)} / pct (${item.packQuantity} un · ${formatBRL(roundMoney(item.lastUnitPrice / item.packQuantity))}/un)`
+                          : `${formatBRL(item.lastUnitPrice)} / ${item.defaultUnit}`
+                        : item.defaultUnit === 'pct' && item.packQuantity && item.packQuantity > 1
+                          ? `pct com ${item.packQuantity} un`
+                          : `Unid. padrão: ${item.defaultUnit}`}
                     </span>
                   </div>
                 </div>
@@ -1513,7 +1538,13 @@ export const CatalogItemsView: React.FC<Props> = ({
                   </label>
                   <select
                     value={defaultUnit}
-                    onChange={(e) => setDefaultUnit(e.target.value as ItemUnit)}
+                    onChange={(e) => {
+                      const nextUnit = e.target.value as ItemUnit;
+                      setDefaultUnit(nextUnit);
+                      if (nextUnit !== 'pct') {
+                        setPackQuantity('');
+                      }
+                    }}
                     className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-white px-3 text-sm text-slate-900 focus:border-emerald-500 focus:outline-none"
                   >
                     {ALLOWED_UNITS.map((u) => (
@@ -1525,7 +1556,7 @@ export const CatalogItemsView: React.FC<Props> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Último preço unitário (R$)
+                    {defaultUnit === 'pct' ? 'Último preço do pacote (R$)' : 'Último preço unitário (R$)'}
                   </label>
                   <input
                     type="number"
@@ -1538,6 +1569,56 @@ export const CatalogItemsView: React.FC<Props> = ({
                   />
                 </div>
               </div>
+
+              {defaultUnit === 'pct' && (() => {
+                const parsedPack = Number.parseInt(packQuantity.trim(), 10);
+                const parsedPrice = Number.parseFloat(lastUnitPrice.replace(',', '.'));
+                const validPreview =
+                  Number.isFinite(parsedPack) &&
+                  parsedPack > 1 &&
+                  Number.isFinite(parsedPrice) &&
+                  parsedPrice > 0;
+                return (
+                  <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-3.5 py-3 space-y-2">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                      <div className="min-w-0">
+                        <label
+                          htmlFor="catalog-pack-qty"
+                          className="block text-xs font-semibold text-emerald-950"
+                        >
+                          Quantidade de itens no pacote (PCT)
+                        </label>
+                        <p className="text-[11px] text-emerald-800/80 mt-0.5">
+                          Informe quantas unidades vêm dentro de 1 pacote para calcular a média individual.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <input
+                          id="catalog-pack-qty"
+                          type="number"
+                          inputMode="numeric"
+                          min="1"
+                          max="10000"
+                          step="1"
+                          value={packQuantity}
+                          onChange={(e) => setPackQuantity(e.target.value.replace(/[^\d]/g, ''))}
+                          placeholder="Ex: 12"
+                          className="w-24 min-h-[40px] rounded-lg border border-emerald-300 bg-white px-2.5 text-sm text-right font-mono tabular-nums text-slate-900 focus:border-emerald-600 focus:outline-none"
+                        />
+                        <span className="text-xs font-medium text-emerald-900">un</span>
+                      </div>
+                    </div>
+                    {validPreview && (
+                      <div className="pt-1.5 border-t border-emerald-200/70 flex items-center justify-between text-xs text-emerald-900">
+                        <span>Média por unidade do pacote</span>
+                        <span className="font-mono tabular-nums font-semibold">
+                          {formatBRL(roundMoney(parsedPrice / parsedPack))} / un
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {modalError && (
                 <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">

@@ -2,6 +2,7 @@ import type { User } from 'firebase/auth';
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -734,6 +735,74 @@ export async function deleteItemFromList(
 // Catalog Items (Cadastro de Itens)
 // -----------------------------------------------------------------------------
 
+function getLocalPackQtyKey(householdId: string): string {
+  return `meu_app_mercado_pack_qty_${householdId}`;
+}
+
+export function readLocalPackQuantities(householdId: string): Record<string, number> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(getLocalPackQtyKey(householdId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, number> = {};
+    for (const [id, val] of Object.entries(parsed)) {
+      if (typeof val === 'number' && Number.isFinite(val) && val >= 1 && val <= 10000) {
+        out[id] = Math.round(val);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function setLocalPackQuantity(
+  householdId: string,
+  catalogId: string,
+  packQuantity?: number,
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const current = readLocalPackQuantities(householdId);
+    if (
+      typeof packQuantity === 'number' &&
+      Number.isFinite(packQuantity) &&
+      packQuantity >= 1 &&
+      packQuantity <= 10000
+    ) {
+      current[catalogId] = Math.round(packQuantity);
+    } else {
+      delete current[catalogId];
+    }
+    window.localStorage.setItem(getLocalPackQtyKey(householdId), JSON.stringify(current));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function sanitizePackQuantity(unit: ItemUnit, packQuantity?: number): number | undefined {
+  if (unit !== 'pct') return undefined;
+  if (typeof packQuantity !== 'number' || !Number.isFinite(packQuantity)) return undefined;
+  const rounded = Math.round(packQuantity);
+  if (rounded < 1 || rounded > 10000) return undefined;
+  return rounded;
+}
+
+function isFirestorePermissionError(err: unknown): boolean {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    code === 'permission-denied' ||
+    msg.toLowerCase().includes('permission-denied') ||
+    msg.toLowerCase().includes('missing or insufficient permissions')
+  );
+}
+
 export async function createCatalogItem(
   householdId: string,
   uid: string,
@@ -743,6 +812,7 @@ export async function createCatalogItem(
     brand?: string;
     category?: string;
     defaultUnit: ItemUnit;
+    packQuantity?: number;
     lastUnitPrice: number;
     photoThumb?: string;
   },
@@ -751,24 +821,41 @@ export async function createCatalogItem(
   const path = `households/${householdId}/catalogItems/${catalogId}`;
   const description = input.description.trim().slice(0, 120);
   if (!description) throw new Error('Informe a descrição do item.');
+  const defaultUnit = normalizeUnit(input.defaultUnit);
+  const cleanPackQty = sanitizePackQuantity(defaultUnit, input.packQuantity);
+
+  const basePayload: Record<string, unknown> = {
+    householdId,
+    description,
+    normalizedKey: normalizeProductKey(description),
+    ean: normalizeEan(input.ean),
+    brand: (input.brand || '').trim().slice(0, 80),
+    category: (input.category || '').trim().slice(0, 60),
+    defaultUnit,
+    lastUnitPrice: roundMoney(input.lastUnitPrice),
+    photoThumb: (input.photoThumb || '').slice(0, 25000),
+    createdBy: uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  setLocalPackQuantity(householdId, catalogId, cleanPackQty);
+
+  const payloadWithPack =
+    cleanPackQty !== undefined ? { ...basePayload, packQuantity: cleanPackQty } : basePayload;
 
   try {
-    await setDoc(doc(db, 'households', householdId, 'catalogItems', catalogId), {
-      householdId,
-      description,
-      normalizedKey: normalizeProductKey(description),
-      ean: normalizeEan(input.ean),
-      brand: (input.brand || '').trim().slice(0, 80),
-      category: (input.category || '').trim().slice(0, 60),
-      defaultUnit: normalizeUnit(input.defaultUnit),
-      lastUnitPrice: roundMoney(input.lastUnitPrice),
-      photoThumb: (input.photoThumb || '').slice(0, 25000),
-      createdBy: uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(doc(db, 'households', householdId, 'catalogItems', catalogId), payloadWithPack);
     return catalogId;
   } catch (error) {
+    if (cleanPackQty !== undefined && isFirestorePermissionError(error)) {
+      try {
+        await setDoc(doc(db, 'households', householdId, 'catalogItems', catalogId), basePayload);
+        return catalogId;
+      } catch (retryError) {
+        handleFirestoreError(retryError, OperationType.CREATE, path);
+      }
+    }
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }
@@ -782,6 +869,7 @@ export async function updateCatalogItem(
     brand: string;
     category: string;
     defaultUnit: ItemUnit;
+    packQuantity?: number;
     lastUnitPrice: number;
     photoThumb: string;
   },
@@ -793,6 +881,12 @@ export async function updateCatalogItem(
   const normalizedKey = normalizeProductKey(description);
   const ean = normalizeEan(updates.ean);
   const photoThumb = (updates.photoThumb || '').slice(0, 25000);
+  const defaultUnit = normalizeUnit(updates.defaultUnit);
+  const rawPackQty =
+    'packQuantity' in updates ? updates.packQuantity : catalogItem.packQuantity;
+  const cleanPackQty = sanitizePackQuantity(defaultUnit, rawPackQty);
+
+  setLocalPackQuantity(householdId, catalogItem.id, cleanPackQty);
 
   // Propagate updated EAN and photoThumb to matching items already in shopping lists
   const matchingItems = allListItems
@@ -809,19 +903,27 @@ export async function updateCatalogItem(
     })
     .slice(0, 200);
 
-  try {
+  const commitUpdate = async (includePackField: boolean) => {
     const batch = writeBatch(db);
-    batch.update(doc(db, 'households', householdId, 'catalogItems', catalogItem.id), {
+    const catalogPayload: Record<string, unknown> = {
       description,
       normalizedKey,
       ean,
       brand: updates.brand.trim().slice(0, 80),
       category: updates.category.trim().slice(0, 60),
-      defaultUnit: normalizeUnit(updates.defaultUnit),
+      defaultUnit,
       lastUnitPrice: roundMoney(updates.lastUnitPrice),
       photoThumb,
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (includePackField) {
+      if (cleanPackQty !== undefined) {
+        catalogPayload.packQuantity = cleanPackQty;
+      } else if (catalogItem.packQuantity !== undefined) {
+        catalogPayload.packQuantity = deleteField();
+      }
+    }
+    batch.update(doc(db, 'households', householdId, 'catalogItems', catalogItem.id), catalogPayload);
 
     for (const item of matchingItems) {
       batch.update(doc(db, 'households', householdId, 'items', item.id), {
@@ -832,14 +934,30 @@ export async function updateCatalogItem(
     }
 
     await batch.commit();
+  };
+
+  const hasPackChange =
+    cleanPackQty !== undefined || catalogItem.packQuantity !== undefined;
+
+  try {
+    await commitUpdate(hasPackChange);
     return matchingItems.length;
   } catch (error) {
+    if (hasPackChange && isFirestorePermissionError(error)) {
+      try {
+        await commitUpdate(false);
+        return matchingItems.length;
+      } catch (retryError) {
+        handleFirestoreError(retryError, OperationType.UPDATE, path);
+      }
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
 export async function deleteCatalogItem(householdId: string, catalogId: string): Promise<void> {
   const path = `households/${householdId}/catalogItems/${catalogId}`;
+  setLocalPackQuantity(householdId, catalogId, undefined);
   try {
     await deleteDoc(doc(db, 'households', householdId, 'catalogItems', catalogId));
   } catch (error) {

@@ -10,6 +10,7 @@ export type AppTab =
   | 'categories'
   | 'supermarkets'
   | 'dashboard'
+  | 'averages'
   | 'voice'
   | 'family';
 
@@ -75,6 +76,7 @@ export interface CatalogItem {
   brand: string;
   category: string;
   defaultUnit: ItemUnit;
+  packQuantity?: number;
   lastUnitPrice: number;
   photoThumb: string;
   createdBy: string;

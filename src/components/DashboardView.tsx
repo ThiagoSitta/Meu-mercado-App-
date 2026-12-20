@@ -11,7 +11,9 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  BarChart3,
   Barcode,
+  Calculator,
   ChevronDown,
   ChevronUp,
   FileUp,
@@ -38,6 +40,7 @@ interface Props {
   allItems: ShoppingItem[];
   catalogItems: CatalogItem[];
   loading: boolean;
+  onSwitchTab?: (tab: 'dashboard' | 'averages') => void;
   onOpenImportModal: () => void;
   onLoadDemoPurchases: () => Promise<void>;
 }
@@ -72,6 +75,7 @@ export const DashboardView: React.FC<Props> = ({
   allItems,
   catalogItems,
   loading,
+  onSwitchTab,
   onOpenImportModal,
   onLoadDemoPurchases,
 }) => {
@@ -327,6 +331,27 @@ export const DashboardView: React.FC<Props> = ({
 
   return (
     <div className="space-y-6">
+      {onSwitchTab && (
+        <div className="lg:hidden grid grid-cols-2 gap-1 p-1 rounded-xl bg-white/80 backdrop-blur-md border border-slate-200/80">
+          <button
+            type="button"
+            onClick={() => onSwitchTab('dashboard')}
+            className="min-h-[40px] flex items-center justify-center gap-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white whitespace-nowrap"
+          >
+            <BarChart3 className="w-3.5 h-3.5" />
+            Dashboard
+          </button>
+          <button
+            type="button"
+            onClick={() => onSwitchTab('averages')}
+            className="min-h-[40px] flex items-center justify-center gap-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+          >
+            <Calculator className="w-3.5 h-3.5" />
+            Valor médio produtos
+          </button>
+        </div>
+      )}
+
       {/* Header & Range Selector */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>

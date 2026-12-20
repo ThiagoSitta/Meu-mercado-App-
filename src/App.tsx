@@ -10,6 +10,7 @@ import {
 import { collection, doc, limit, onSnapshot, query } from 'firebase/firestore';
 import {
   BarChart3,
+  Calculator,
   FileUp,
   Loader2,
   LogOut,
@@ -56,6 +57,7 @@ import {
   finalizeShoppingList,
   joinFamilyByInviteCode,
   loadSampleFourPurchases,
+  readLocalPackQuantities,
   regenerateHouseholdVoiceKey,
   removeFamilyMember,
   renameHousehold,
@@ -76,6 +78,7 @@ import { CatalogItemsView } from './components/CatalogItemsView';
 import { CategoriesView } from './components/CategoriesView';
 import { SupermarketsView } from './components/SupermarketsView';
 import { DashboardView } from './components/DashboardView';
+import { ProductAveragesView } from './components/ProductAveragesView';
 import { VoiceIntegrationView } from './components/VoiceIntegrationView';
 import { FamilyView } from './components/FamilyView';
 import { ReceiptImportModal } from './components/ReceiptImportModal';
@@ -141,6 +144,7 @@ function getInitialUrlParams(): { tab: AppTab; inviteCode: string } {
     tabParam === 'categories' ||
     tabParam === 'supermarkets' ||
     tabParam === 'dashboard' ||
+    tabParam === 'averages' ||
     tabParam === 'voice' ||
     tabParam === 'family'
   ) {
@@ -221,6 +225,7 @@ export default function App() {
   const [lists, setLists] = useState<ShoppingList[]>([]);
   const [allItems, setAllItems] = useState<ShoppingItem[]>([]);
   const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
+  const [packQtyVersion, setPackQtyVersion] = useState(0);
   const [categories, setCategories] = useState<ProductCategory[]>([]);
   const [categoriesPermissionBlocked, setCategoriesPermissionBlocked] = useState(false);
   const [supermarkets, setSupermarkets] = useState<Supermarket[]>([]);
@@ -463,16 +468,29 @@ export default function App() {
     return allItems.filter((i) => i.listId === selectedList.id);
   }, [allItems, selectedList]);
 
+  const effectiveCatalogItems = useMemo(() => {
+    if (!activeHouseholdId) return catalogItems;
+    const localPackMap = readLocalPackQuantities(activeHouseholdId);
+    return catalogItems.map((item) => {
+      if (item.defaultUnit !== 'pct') return item;
+      const mergedPack = item.packQuantity ?? localPackMap[item.id];
+      if (mergedPack && mergedPack >= 1) {
+        return { ...item, packQuantity: mergedPack };
+      }
+      return item;
+    });
+  }, [catalogItems, activeHouseholdId, packQtyVersion]);
+
   const knownProductSuggestions = useMemo(() => {
     const map = new Map<string, string>();
-    catalogItems.forEach((c) => {
+    effectiveCatalogItems.forEach((c) => {
       if (!map.has(c.normalizedKey)) map.set(c.normalizedKey, c.description);
     });
     allItems.forEach((i) => {
       if (!map.has(i.normalizedKey)) map.set(i.normalizedKey, i.description);
     });
     return Array.from(map.values()).slice(0, 100);
-  }, [catalogItems, allItems]);
+  }, [effectiveCatalogItems, allItems]);
 
   const categoryOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -767,6 +785,7 @@ export default function App() {
     { id: 'categories', label: 'Categorias', shortLabel: 'Categorias', icon: <Tag className="w-5 h-5" /> },
     { id: 'supermarkets', label: 'Supermercados', shortLabel: 'Mercados', icon: <Store className="w-5 h-5" /> },
     { id: 'dashboard', label: 'Dashboard', shortLabel: 'Dashboard', icon: <BarChart3 className="w-5 h-5" /> },
+    { id: 'averages', label: 'Valor médio produtos', shortLabel: 'Médias', icon: <Calculator className="w-5 h-5" /> },
     { id: 'voice', label: 'Voz & Assistentes', shortLabel: 'Voz', icon: <Mic className="w-5 h-5" /> },
     { id: 'family', label: 'Família & App', shortLabel: 'Família', icon: <Users className="w-5 h-5" /> },
   ];
@@ -779,7 +798,7 @@ export default function App() {
   }> = [
     { id: 'lists', matchTabs: ['lists'], shortLabel: 'Compras', icon: <ShoppingBasket className="w-5 h-5" /> },
     { id: 'catalog', matchTabs: ['catalog', 'categories', 'supermarkets'], shortLabel: 'Cadastros', icon: <Package className="w-5 h-5" /> },
-    { id: 'dashboard', matchTabs: ['dashboard'], shortLabel: 'Dashboard', icon: <BarChart3 className="w-5 h-5" /> },
+    { id: 'dashboard', matchTabs: ['dashboard', 'averages'], shortLabel: 'Dashboard', icon: <BarChart3 className="w-5 h-5" /> },
     { id: 'voice', matchTabs: ['voice'], shortLabel: 'Voz', icon: <Mic className="w-5 h-5" /> },
     { id: 'family', matchTabs: ['family'], shortLabel: 'Família', icon: <Users className="w-5 h-5" /> },
   ];
@@ -1438,7 +1457,7 @@ export default function App() {
 
           {activeTab === 'catalog' && (
             <CatalogItemsView
-              catalogItems={catalogItems}
+              catalogItems={effectiveCatalogItems}
               allListItems={allItems}
               categoryOptions={categoryOptions}
               initialCategoryFilter={catalogCategoryFilter}
@@ -1453,6 +1472,7 @@ export default function App() {
               onCreateItem={async (input) => {
                 if (!activeHouseholdId || !uid) return;
                 await createCatalogItem(activeHouseholdId, uid, input);
+                setPackQtyVersion((v) => v + 1);
                 showToast(`Item "${input.description}" cadastrado.`);
               }}
               onUpdateItem={async (item, updates, options) => {
@@ -1463,6 +1483,7 @@ export default function App() {
                   updates,
                   allItems,
                 );
+                setPackQtyVersion((v) => v + 1);
                 if (!options?.silent) {
                   showToast(
                     synced > 0
@@ -1475,6 +1496,7 @@ export default function App() {
               onDeleteItem={async (catalogId) => {
                 if (!activeHouseholdId) return;
                 await deleteCatalogItem(activeHouseholdId, catalogId);
+                setPackQtyVersion((v) => v + 1);
                 showToast('Item removido do cadastro.');
               }}
               onSyncFromLists={async () => {
@@ -1595,10 +1617,62 @@ export default function App() {
             <DashboardView
               lists={lists}
               allItems={allItems}
-              catalogItems={catalogItems}
+              catalogItems={effectiveCatalogItems}
               loading={loadingData}
+              onSwitchTab={(tab) => setActiveTab(tab)}
               onOpenImportModal={() => setImportModalOpen(true)}
               onLoadDemoPurchases={handleLoadDemo}
+            />
+          )}
+
+          {activeTab === 'averages' && (
+            <ProductAveragesView
+              lists={lists}
+              allItems={allItems}
+              catalogItems={effectiveCatalogItems}
+              categoryOptions={categoryOptions}
+              loading={loadingData}
+              onSwitchTab={(tab) => setActiveTab(tab)}
+              onOpenImportModal={() => setImportModalOpen(true)}
+              onLoadDemoPurchases={handleLoadDemo}
+              onSavePackQuantity={async ({
+                catalogItem,
+                description,
+                ean,
+                lastUnitPrice,
+                photoThumb,
+                packQuantity,
+              }) => {
+                if (!activeHouseholdId || !uid) return;
+                if (catalogItem) {
+                  await updateCatalogItem(
+                    activeHouseholdId,
+                    catalogItem,
+                    {
+                      description: catalogItem.description,
+                      ean: catalogItem.ean,
+                      brand: catalogItem.brand,
+                      category: catalogItem.category,
+                      defaultUnit: 'pct',
+                      packQuantity,
+                      lastUnitPrice: catalogItem.lastUnitPrice || lastUnitPrice,
+                      photoThumb: catalogItem.photoThumb,
+                    },
+                    allItems,
+                  );
+                } else {
+                  await createCatalogItem(activeHouseholdId, uid, {
+                    description,
+                    ean,
+                    defaultUnit: 'pct',
+                    packQuantity,
+                    lastUnitPrice,
+                    photoThumb,
+                  });
+                }
+                setPackQtyVersion((v) => v + 1);
+                showToast(`Pacote atualizado para ${packQuantity} un em "${description}".`);
+              }}
             />
           )}
 

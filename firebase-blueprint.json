@@ -388,6 +388,10 @@
           "type": "string",
           "enum": ["un", "kg", "g", "L", "ml", "pct", "cx"]
         },
+        "packQuantity": {
+          "type": "number",
+          "description": "Optional number of individual items inside a package when defaultUnit is pct."
+        },
         "lastUnitPrice": {
           "type": "number"
         },
