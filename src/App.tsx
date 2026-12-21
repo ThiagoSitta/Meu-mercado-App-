@@ -142,12 +142,13 @@ function writeLocalCategories(householdId: string, list: ProductCategory[]): voi
   }
 }
 
-function getInitialUrlParams(): { tab: AppTab; inviteCode: string } {
-  if (typeof window === 'undefined') return { tab: 'lists', inviteCode: '' };
+function getInitialUrlParams(): { tab: AppTab; inviteCode: string; autoVoice: boolean } {
+  if (typeof window === 'undefined') return { tab: 'lists', inviteCode: '', autoVoice: false };
   const params = new URLSearchParams(window.location.search);
   const inviteCode = (params.get('convite') || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const autoVoice = params.get('voice') === '1';
   const tabParam = params.get('tab');
-  if (inviteCode) return { tab: 'family', inviteCode };
+  if (inviteCode) return { tab: 'family', inviteCode, autoVoice: false };
   if (
     tabParam === 'catalog' ||
     tabParam === 'categories' ||
@@ -157,9 +158,9 @@ function getInitialUrlParams(): { tab: AppTab; inviteCode: string } {
     tabParam === 'voice' ||
     tabParam === 'family'
   ) {
-    return { tab: tabParam, inviteCode: '' };
+    return { tab: tabParam, inviteCode: '', autoVoice };
   }
-  return { tab: 'lists', inviteCode: '' };
+  return { tab: 'lists', inviteCode: '', autoVoice };
 }
 
 function formatFirebaseAuthError(err: unknown): { message: string; suggestRedirect: boolean } {
@@ -241,6 +242,7 @@ export default function App() {
   const [loadingData, setLoadingData] = useState(true);
 
   const [activeTab, setActiveTab] = useState<AppTab>(initialParams.tab);
+  const [autoOpenVoice, setAutoOpenVoice] = useState<boolean>(initialParams.autoVoice);
   const [catalogCategoryFilter, setCatalogCategoryFilter] = useState<string>('');
   const [pendingInviteCode, setPendingInviteCode] = useState<string>(initialParams.inviteCode);
   const [selectedListId, setSelectedListId] = useState<string | null>(null);
@@ -1543,6 +1545,13 @@ export default function App() {
               registeredSupermarkets={supermarkets}
               loadingItems={loadingData}
               knownProductSuggestions={knownProductSuggestions}
+              autoOpenVoice={autoOpenVoice}
+              onAutoVoiceHandled={() => {
+                setAutoOpenVoice(false);
+                if (typeof window !== 'undefined' && window.location.search.includes('voice=')) {
+                  window.history.replaceState({}, '', '/');
+                }
+              }}
               onCreateCategory={(name) =>
                 handleCreateCategory({ name }, { returnExistingIfDuplicate: true })
               }
@@ -1675,16 +1684,44 @@ export default function App() {
                 );
               }}
               onAddVoiceItems={async (voiceItems) => {
-                if (!activeHouseholdId || !uid || !selectedList) return [];
-                return addManyItemsToActiveListWithIds(
+                if (!activeHouseholdId || !uid || !profile) return [];
+                const targetActive =
+                  selectedList?.status === 'active' ? selectedList : activeEditableList;
+                if (targetActive) {
+                  if (selectedList?.id !== targetActive.id) {
+                    setSelectedListId(targetActive.id);
+                  }
+                  const targetItems = allItems.filter((i) => i.listId === targetActive.id);
+                  return addManyItemsToActiveListWithIds(
+                    activeHouseholdId,
+                    targetActive,
+                    uid,
+                    `${profile.displayName} (Voz)`,
+                    voiceItems,
+                    targetItems,
+                    effectiveCatalogItems,
+                  );
+                }
+                const newListId = await createShoppingListWithItems(
                   activeHouseholdId,
-                  selectedList,
                   uid,
                   `${profile.displayName} (Voz)`,
-                  voiceItems,
-                  selectedListItems,
+                  {
+                    title: 'Lista por Voz',
+                    supermarket: UNDEFINED_SUPERMARKET_LABEL,
+                    purchaseDate: todayISO(),
+                    source: 'voice',
+                    status: 'active',
+                  },
+                  voiceItems.map((m) => ({
+                    ...m,
+                    tempId: generateSafeId('vitem'),
+                  })),
                   effectiveCatalogItems,
                 );
+                setSelectedListId(newListId);
+                showToast(`Nova "Lista por Voz" criada com ${voiceItems.length} item(ns).`);
+                return [];
               }}
               onUpdateItem={async (item, updates, options) => {
                 if (!activeHouseholdId || !uid || !selectedList) return;
@@ -2125,7 +2162,7 @@ export default function App() {
       {toast && (
         <div
           role="status"
-          className="fixed bottom-20 lg:bottom-6 right-4 z-50 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-medium text-white shadow-lg"
+          className="fixed bottom-36 lg:bottom-22 left-4 right-4 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 z-50 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-medium text-white shadow-lg text-center max-w-md"
         >
           {toast}
         </div>

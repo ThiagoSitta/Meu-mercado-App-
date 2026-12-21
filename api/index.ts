@@ -1396,11 +1396,19 @@ function parseWebhookBodyObject(rawBody: unknown): { body: Record<string, unknow
 }
 
 function extractVoiceToken(req: express.Request, body: Record<string, unknown>): string {
-  const headerToken = typeof req.headers['x-voice-token'] === 'string' ? req.headers['x-voice-token'] : '';
-  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
-  const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
-  const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
-  return String(body.token ?? headerToken ?? bearerToken ?? queryToken ?? '').trim();
+  const candidates = [
+    typeof body.token === 'string' ? body.token : '',
+    typeof req.headers['x-voice-token'] === 'string' ? req.headers['x-voice-token'] : '',
+    typeof req.headers.authorization === 'string' && req.headers.authorization.toLowerCase().startsWith('bearer ')
+      ? req.headers.authorization.slice(7)
+      : '',
+    typeof req.query.token === 'string' ? req.query.token : '',
+  ];
+  for (const c of candidates) {
+    const trimmed = c.trim();
+    if (trimmed) return trimmed;
+  }
+  return '';
 }
 
 function extractVoicePhrase(
@@ -1435,13 +1443,24 @@ function extractVoicePhrase(
     const alexaReq = body.request as Record<string, unknown>;
     const intent = alexaReq.intent as Record<string, unknown> | undefined;
     const slots = intent?.slots as Record<string, { value?: string }> | undefined;
-    const slotValue =
+    const preferredSlotValue =
       slots?.item?.value ||
+      slots?.itens?.value ||
+      slots?.produto?.value ||
+      slots?.produtos?.value ||
       slots?.phrase?.value ||
+      slots?.frase?.value ||
       slots?.product?.value ||
       slots?.query?.value ||
       '';
-    if (slotValue.trim()) return slotValue.trim().slice(0, 400);
+    if (preferredSlotValue.trim()) return preferredSlotValue.trim().slice(0, 400);
+    if (slots) {
+      for (const slot of Object.values(slots)) {
+        if (typeof slot?.value === 'string' && slot.value.trim()) {
+          return slot.value.trim().slice(0, 400);
+        }
+      }
+    }
   }
 
   if (rawText) return rawText.slice(0, 400);
@@ -1467,7 +1486,7 @@ export function createApiApp(): express.Express {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, version: '1.0', service: 'meu-app-mercado-api' });
+    res.json({ ok: true, version: '2.1', service: 'meu-app-mercado-api' });
   });
 
   // Parse PDF or Image grocery receipt via Gemini multimodal Interactions API
@@ -1640,9 +1659,62 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const rawSource = String(body.source ?? req.query.source ?? 'webhook').toLowerCase();
+      const rawSource = String(body.source ?? req.query.source ?? (body.request ? 'alexa' : 'webhook')).toLowerCase();
       const source: 'google_home' | 'alexa' | 'webhook' =
         rawSource === 'alexa' ? 'alexa' : rawSource === 'google_home' ? 'google_home' : 'webhook';
+
+      // Handle native Amazon Alexa Skill lifecycle requests (Launch / Help / Stop / Cancel / SessionEnded)
+      if (body.request && typeof body.request === 'object') {
+        const alexaReq = body.request as {
+          type?: string;
+          intent?: { name?: string };
+        };
+        if (alexaReq.type === 'LaunchRequest') {
+          const welcome =
+            'Olá! Meu App Mercado está pronto. Diga o produto que deseja adicionar na sua lista, por exemplo: adicionar dois litros de leite.';
+          res.json({
+            version: '1.0',
+            response: {
+              outputSpeech: { type: 'PlainText', text: welcome },
+              reprompt: {
+                outputSpeech: { type: 'PlainText', text: 'Qual item você quer colocar na lista de mercado?' },
+              },
+              shouldEndSession: false,
+            },
+          });
+          return;
+        }
+        if (alexaReq.type === 'SessionEndedRequest') {
+          res.json({ version: '1.0', response: { shouldEndSession: true } });
+          return;
+        }
+        if (alexaReq.type === 'IntentRequest') {
+          const intentName = alexaReq.intent?.name || '';
+          if (intentName === 'AMAZON.StopIntent' || intentName === 'AMAZON.CancelIntent') {
+            res.json({
+              version: '1.0',
+              response: {
+                outputSpeech: { type: 'PlainText', text: 'Tudo bem, até a próxima compra!' },
+                shouldEndSession: true,
+              },
+            });
+            return;
+          }
+          if (intentName === 'AMAZON.HelpIntent') {
+            res.json({
+              version: '1.0',
+              response: {
+                outputSpeech: {
+                  type: 'PlainText',
+                  text: 'Diga o produto e a quantidade que deseja incluir na lista, como: adicionar três caixas de leite e arroz cinco quilos.',
+                },
+                shouldEndSession: false,
+              },
+            });
+            return;
+          }
+        }
+      }
 
       const phrase = extractVoicePhrase(req, body, rawText);
       const nowIso = new Date().toISOString();

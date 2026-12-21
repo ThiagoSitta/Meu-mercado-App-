@@ -57,10 +57,10 @@ export default defineConfig(() => {
           ],
           shortcuts: [
             {
-              name: 'Adicionar por Voz',
-              short_name: 'Voz',
-              url: '/?tab=voice',
-              description: 'Dite itens rapidamente para sua lista ativa',
+              name: 'Ditar para o Mercado',
+              short_name: 'Falar agora',
+              url: '/?tab=lists&voice=1',
+              description: 'Abre direto na lista de compras pronto para ditar itens por voz',
             },
             {
               name: 'Dashboard de Preços',

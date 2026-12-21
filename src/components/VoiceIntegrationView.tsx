@@ -557,14 +557,16 @@ export const VoiceIntegrationView: React.FC<Props> = ({
           ) : (
             <ol className="text-xs text-slate-600 space-y-1.5 list-decimal pl-4 leading-relaxed">
               <li>
-                Crie uma rotina no app <strong>Amazon Alexa</strong> (ou Skill personalizada / IFTTT Alexa Webhook) com o comando{' '}
-                <em>&ldquo;Alexa, colocar na lista do mercado [item]&rdquo;</em>.
+                A Amazon encerrou a integração oficial da Alexa com o IFTTT — por isso, para falar <strong>qualquer produto livremente</strong> na Alexa, crie uma <strong>Skill personalizada gratuita</strong> em <strong>developer.amazon.com/alexa/console/ask</strong> (Idioma: Português Brasil).
               </li>
               <li>
-                Configure o endpoint HTTPS acima com o cabeçalho <code>x-voice-token</code> ou o campo <code>token</code> no JSON.
+                No menu <strong>Endpoint → HTTPS</strong> da Skill, cole a URL abaixo (já com a chave da sua família incluída) e selecione o certificado <em>&ldquo;My development endpoint is a sub-domain of a domain that has a wildcard certificate&rdquo;</em>:
+                <div className="mt-1.5 rounded-lg bg-white border border-slate-200 px-2.5 py-1.5 font-mono text-[11px] text-slate-800 break-all select-all">
+                  {`${webhookUrl}?token=${encodeURIComponent(household?.voiceWebhookKey || 'SUA_CHAVE')}&source=alexa`}
+                </div>
               </li>
               <li>
-                O endpoint já devolve a resposta falada no formato oficial <code>outputSpeech</code> para a Alexa confirmar em voz alta.
+                Crie um Intent (ex.: <code>AdicionarItemIntent</code>) com um slot livre (<code>AMAZON.SearchQuery</code>) chamado <code>item</code> e frases como <em>&ldquo;adicionar {'{item}'}&rdquo;</em>. O endpoint já entende <code>LaunchRequest</code> e responde em voz alta pela Alexa!
               </li>
             </ol>
           )}

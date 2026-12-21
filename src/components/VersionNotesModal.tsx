@@ -1,13 +1,41 @@
 import React from 'react';
 import { Check, X } from 'lucide-react';
 
-export const APP_VERSION = '2.0';
+export const APP_VERSION = '2.1';
 export const APP_RELEASE_DATE = 'Dezembro 2026';
 
 interface Props {
   open: boolean;
   onClose: () => void;
 }
+
+const V2_1_HIGHLIGHTS: Array<{ title: string; detail: string }> = [
+  {
+    title: 'Botão fixo "Falar agora" na lista + atalho rápido no celular',
+    detail:
+      'Dite vários itens de uma vez direto na tela de Listas de Compras (com modo contínuo e criação automática da "Lista por Voz") ou abra pelo atalho "Ditar para o Mercado" no ícone do app instalado.',
+  },
+  {
+    title: 'Ranking dos supermercados mais baratos (1º ao 10º) no Dashboard',
+    detail:
+      'Compare automaticamente os itens comprados em 2 ou mais mercados por código EAN e descrição (nessa ordem) para descobrir qual supermercado sai mais em conta.',
+  },
+  {
+    title: 'Cálculo automático por peso (kg) no Cadastro de Itens',
+    detail:
+      'Ao selecionar unidade "kg", informe o peso e o valor por quilo para calcular automaticamente o valor total e sugerir o peso padrão na lista de compras.',
+  },
+  {
+    title: 'Sincronização automática de voz e suporte nativo à Alexa Skill',
+    detail:
+      'Recebimento automático de comandos de voz a cada 10 segundos e ao voltar ao app, histórico dos últimos comandos recebidos no webhook e suporte completo à Skill personalizada da Amazon Alexa.',
+  },
+  {
+    title: 'Inclusão direta na lista (cadastrados + novos sem bloqueio)',
+    detail:
+      'Itens já cadastrados entram com foto, EAN e preço médio automaticamente; itens novos entram direto na lista para completar fabricante e preço depois.',
+  },
+];
 
 const V2_HIGHLIGHTS: Array<{ title: string; detail: string }> = [
   {
@@ -91,9 +119,9 @@ export const VersionNotesModal: React.FC<Props> = ({ open, onClose }) => {
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
           <div className="space-y-3.5">
             <div className="text-xs font-semibold uppercase tracking-wider text-emerald-700">
-              Novidades da Versão 2.0
+              Novidades da Versão 2.1
             </div>
-            {V2_HIGHLIGHTS.map((item) => (
+            {V2_1_HIGHLIGHTS.map((item) => (
               <div key={item.title} className="flex items-start gap-3">
                 <span className="mt-0.5 w-5 h-5 rounded-md bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
                   <Check className="w-3.5 h-3.5 stroke-[2.5]" />
@@ -101,6 +129,23 @@ export const VersionNotesModal: React.FC<Props> = ({ open, onClose }) => {
                 <div className="min-w-0">
                   <div className="text-sm font-semibold text-slate-900">{item.title}</div>
                   <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">{item.detail}</p>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="pt-4 border-t border-slate-100 space-y-3">
+            <div className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              Novidades da Versão 2.0
+            </div>
+            {V2_HIGHLIGHTS.map((item) => (
+              <div key={item.title} className="flex items-start gap-3">
+                <span className="mt-0.5 w-5 h-5 rounded-md bg-slate-100 text-slate-600 flex items-center justify-center shrink-0">
+                  <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-sm font-medium text-slate-800">{item.title}</div>
+                  <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">{item.detail}</p>
                 </div>
               </div>
             ))}
