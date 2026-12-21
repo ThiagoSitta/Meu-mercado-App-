@@ -1,6 +1,9 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
+  CheckCircle2,
+  Clock,
   Copy,
   Loader2,
   Mic,
@@ -20,6 +23,16 @@ import {
   roundQty,
 } from '../utils/format';
 import { parseVoicePhraseLocal } from '../utils/catalogMatcher';
+
+export interface VoiceWebhookEvent {
+  id: string;
+  source: 'google_home' | 'alexa' | 'webhook';
+  phrase: string;
+  items: Array<{ description: string; quantity: number; unit: string; unitPrice: number }>;
+  receivedAt: string;
+  status: 'queued' | 'synced' | 'ignored';
+  note?: string;
+}
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -48,6 +61,8 @@ interface Props {
   household: Household | null;
   isOwner: boolean;
   activeList: ShoppingList | null;
+  recentWebhookEvents: VoiceWebhookEvent[];
+  syncingQueue: boolean;
   onAddParsedItems: (
     items: Array<{ description: string; quantity: number; unit: ItemUnit; unitPrice: number }>,
   ) => Promise<void>;
@@ -55,10 +70,22 @@ interface Props {
   onSyncVoiceQueue: () => Promise<number>;
 }
 
+function formatEventTime(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
 export const VoiceIntegrationView: React.FC<Props> = ({
   household,
   isOwner,
   activeList,
+  recentWebhookEvents,
+  syncingQueue,
   onAddParsedItems,
   onRegenerateVoiceKey,
   onSyncVoiceQueue,
@@ -75,6 +102,7 @@ export const VoiceIntegrationView: React.FC<Props> = ({
   const [assistantTab, setAssistantTab] = useState<'google_home' | 'alexa'>('google_home');
   const [copiedKey, setCopiedKey] = useState<'url' | 'token' | 'payload' | null>(null);
   const [testingWebhook, setTestingWebhook] = useState(false);
+  const [manualSyncFeedback, setManualSyncFeedback] = useState<string | null>(null);
   const [regenerating, setRegenerating] = useState(false);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
 
@@ -142,10 +170,6 @@ export const VoiceIntegrationView: React.FC<Props> = ({
   const handleSubmitPhrase = async (inputPhrase?: string) => {
     const text = (inputPhrase ?? phrase).trim();
     if (!text) return;
-    if (!activeList) {
-      setError('Crie ou selecione uma lista em andamento na aba Compras antes de adicionar por voz.');
-      return;
-    }
 
     setProcessing(true);
     setError(null);
@@ -197,11 +221,15 @@ export const VoiceIntegrationView: React.FC<Props> = ({
       await onAddParsedItems(parsed);
       setLastItems(parsed);
       setPhrase('');
-      const marketLabel = isUndefinedSupermarket(activeList.supermarket)
-        ? 'Mercado a definir'
-        : activeList.supermarket;
+      const targetDescription = activeList
+        ? `"${activeList.title}" (${
+            isUndefinedSupermarket(activeList.supermarket)
+              ? 'Mercado a definir'
+              : activeList.supermarket
+          })`
+        : '"Lista por Voz" (criada automaticamente)';
       setFeedback(
-        `${parsed.length} ${parsed.length === 1 ? 'item incluído direto' : 'itens incluídos direto'} em "${activeList.title}" (${marketLabel}). Itens do cadastro usam foto e média; itens novos entram para completar depois.`,
+        `${parsed.length} ${parsed.length === 1 ? 'item incluído direto' : 'itens incluídos direto'} em ${targetDescription}. Itens do cadastro usam foto e média; itens novos entram para completar depois.`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao processar comando.');
@@ -224,22 +252,34 @@ export const VoiceIntegrationView: React.FC<Props> = ({
     {
       token: household?.voiceWebhookKey || 'SEU_TOKEN',
       source: assistantTab,
-      phrase: 'Adicionar 2 pacotes de café pilão a 19,90 e 4 litros de leite integral',
+      phrase: '2 litros de leite integral e 1 pacote de café',
     },
     null,
     2,
   );
 
+  const handleManualSync = async () => {
+    setError(null);
+    setManualSyncFeedback(null);
+    try {
+      const syncedCount = await onSyncVoiceQueue();
+      setManualSyncFeedback(
+        syncedCount > 0
+          ? `${syncedCount} ${syncedCount === 1 ? 'item sincronizado' : 'itens sincronizados'} na sua lista!`
+          : 'Nenhum item pendente na fila no momento.',
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao sincronizar comandos de voz.');
+    }
+  };
+
   const handleSimulateSmartSpeaker = async () => {
     if (!household) return;
-    if (!activeList) {
-      setError('Crie uma lista em andamento na aba Compras para receber os itens do teste.');
-      return;
-    }
 
     setTestingWebhook(true);
     setError(null);
     setFeedback(null);
+    setManualSyncFeedback(null);
     try {
       const testPhrase =
         assistantTab === 'alexa'
@@ -262,7 +302,7 @@ export const VoiceIntegrationView: React.FC<Props> = ({
 
       const syncedCount = await onSyncVoiceQueue();
       setFeedback(
-        `${data.speech || 'Comando recebido!'} (${syncedCount} ${syncedCount === 1 ? 'item sincronizado' : 'itens sincronizados'} com sua lista ativa).`,
+        `${data.speech || 'Comando recebido!'} (${syncedCount} ${syncedCount === 1 ? 'item sincronizado' : 'itens sincronizados'} com sua lista).`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao testar webhook.');
@@ -298,14 +338,14 @@ export const VoiceIntegrationView: React.FC<Props> = ({
                         ? 'Mercado a definir'
                         : activeList.supermarket
                     })`
-                  : 'Nenhuma lista em andamento'}
+                  : 'Nova "Lista por Voz" será criada automaticamente'}
               </strong>
             </p>
           </div>
 
           <button
             type="button"
-            disabled={processing || !activeList}
+            disabled={processing}
             onClick={startVoiceCapture}
             className={`min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl px-5 py-2.5 text-sm font-medium transition-colors whitespace-nowrap disabled:opacity-50 ${
               listening
@@ -335,7 +375,7 @@ export const VoiceIntegrationView: React.FC<Props> = ({
           />
           <button
             type="submit"
-            disabled={processing || !phrase.trim() || !activeList}
+            disabled={processing || !phrase.trim()}
             className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
           >
             {processing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
@@ -392,7 +432,7 @@ export const VoiceIntegrationView: React.FC<Props> = ({
               Integração Google Home e Amazon Alexa (Webhook)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Conecte suas caixas de som inteligentes via rotina/webhook para incluir produtos na lista da família sem pegar o celular.
+              Conecte suas caixas de som inteligentes via rotina/webhook para incluir produtos na lista da família automaticamente.
             </p>
           </div>
 
@@ -499,21 +539,19 @@ export const VoiceIntegrationView: React.FC<Props> = ({
         <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-4 space-y-3">
           <div className="text-xs font-semibold text-slate-800">
             {assistantTab === 'google_home'
-              ? 'Como configurar no Google Home / Google Assistente:'
+              ? 'Como configurar no Google Home / Google Assistente (IFTTT):'
               : 'Como configurar na Amazon Alexa:'}
           </div>
           {assistantTab === 'google_home' ? (
             <ol className="text-xs text-slate-600 space-y-1.5 list-decimal pl-4 leading-relaxed">
               <li>
-                No <strong>IFTTT</strong> (ou Home Assistant), crie uma rotina conectada ao{' '}
-                <strong>Google Assistant</strong> com a frase gatilho{' '}
-                <em>&ldquo;Ok Google, adicionar no mercado [item]&rdquo;</em>.
+                No <strong>IFTTT</strong>, use o gatilho <strong>Google Assistant v2 → Activate scene</strong> (ex.: cena <em>&ldquo;adicionar leite no mercado&rdquo;</em>). Atenção: o Google removeu o antigo campo livre <code>{'{{TextField}}'}</code> no IFTTT — então, para cenas do IFTTT, coloque o produto diretamente no campo <code>phrase</code> do JSON abaixo (sem chaves).
               </li>
               <li>
-                Na ação, escolha <strong>Webhooks → Make a web request</strong> apontando para a URL acima com método <strong>POST</strong> e Content-Type <code>application/json</code>.
+                Na ação, escolha <strong>Webhooks → Make a web request</strong>, cole a URL de produção acima, escolha <strong>Method: POST</strong>, <strong>Content Type: application/json</strong> e deixe <strong>Additional Headers</strong> em branco.
               </li>
               <li>
-                Cole o JSON abaixo no corpo da requisição (usando <code>{'{{TextField}}'}</code> no campo <code>phrase</code>).
+                Para ditar qualquer produto livremente sem depender de cenas fixas do IFTTT, use o botão <strong>&ldquo;Falar agora&rdquo;</strong> acima ou uma rotina no <strong>MacroDroid (Android)</strong> / <strong>Atalhos (iPhone)</strong> enviando o texto falado no campo <code>phrase</code>.
               </li>
             </ol>
           ) : (
@@ -545,27 +583,91 @@ export const VoiceIntegrationView: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* Live End-to-End Webhook Simulator */}
+        {/* Live End-to-End Sync & Webhook Simulator */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
           <p className="text-xs text-slate-500">
-            Quer ver a integração funcionando agora? Envie um comando real para o webhook e acompanhe os itens entrando na sua lista ativa.
+            O app sincroniza automaticamente a cada 10s enquanto aberto e sempre que você voltar para esta tela.
           </p>
-          <button
-            type="button"
-            disabled={testingWebhook || !activeList}
-            onClick={handleSimulateSmartSpeaker}
-            className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap shrink-0"
-          >
-            {testingWebhook ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Play className="w-4 h-4" />
-            )}
-            <span>
-              Testar como {assistantTab === 'alexa' ? 'Alexa' : 'Google Home'}
-            </span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={syncingQueue || !household?.voiceWebhookKey}
+              onClick={handleManualSync}
+              className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw className={`w-4 h-4 ${syncingQueue ? 'animate-spin' : ''}`} />
+              <span>Sincronizar agora</span>
+            </button>
+            <button
+              type="button"
+              disabled={testingWebhook || !household?.voiceWebhookKey}
+              onClick={handleSimulateSmartSpeaker}
+              className="min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 whitespace-nowrap"
+            >
+              {testingWebhook ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Play className="w-4 h-4" />
+              )}
+              <span>
+                Testar como {assistantTab === 'alexa' ? 'Alexa' : 'Google Home'}
+              </span>
+            </button>
+          </div>
         </div>
+
+        {manualSyncFeedback && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-700">
+            {manualSyncFeedback}
+          </div>
+        )}
+
+        {/* Recent Webhook Activity */}
+        {recentWebhookEvents.length > 0 && (
+          <div className="pt-2 border-t border-slate-100 space-y-2">
+            <div className="text-xs font-semibold text-slate-700">
+              Últimos comandos recebidos pelo webhook
+            </div>
+            <div className="divide-y divide-slate-100 border border-slate-200/80 rounded-xl overflow-hidden bg-white">
+              {recentWebhookEvents.slice(0, 8).map((evt) => (
+                <div key={evt.id} className="px-3.5 py-2.5 space-y-1 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      {evt.status === 'synced' ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      ) : evt.status === 'queued' ? (
+                        <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                      ) : (
+                        <AlertCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />
+                      )}
+                      <span className="font-medium text-slate-800 truncate">
+                        &ldquo;{evt.phrase}&rdquo;
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
+                      {formatEventTime(evt.receivedAt)} ·{' '}
+                      {evt.status === 'synced'
+                        ? 'Sincronizado'
+                        : evt.status === 'queued'
+                          ? 'Na fila'
+                          : 'Aviso'}
+                    </span>
+                  </div>
+                  {evt.items.length > 0 && (
+                    <div className="text-[11px] text-slate-500 pl-5">
+                      Itens: {evt.items.map((i) => `${formatQty(i.quantity, i.unit)} ${i.description}`).join(', ')}
+                    </div>
+                  )}
+                  {evt.note && (
+                    <div className="text-[11px] text-red-600 pl-5 leading-relaxed">
+                      {evt.note}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

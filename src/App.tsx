@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   getRedirectResult,
   onAuthStateChanged,
@@ -83,7 +83,7 @@ import { CategoriesView } from './components/CategoriesView';
 import { SupermarketsView } from './components/SupermarketsView';
 import { DashboardView } from './components/DashboardView';
 import { ProductAveragesView } from './components/ProductAveragesView';
-import { VoiceIntegrationView } from './components/VoiceIntegrationView';
+import { VoiceIntegrationView, type VoiceWebhookEvent } from './components/VoiceIntegrationView';
 import { FamilyView } from './components/FamilyView';
 import { ReceiptImportModal } from './components/ReceiptImportModal';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -96,6 +96,8 @@ import {
   normalizeCategoryName,
   normalizeEan,
   normalizeSupermarketName,
+  todayISO,
+  UNDEFINED_SUPERMARKET_LABEL,
 } from './utils/format';
 import { lookupManufacturerByEan } from './utils/productPhoto';
 import { buildProductAverageLookup } from './utils/productAverages';
@@ -245,6 +247,9 @@ export default function App() {
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [versionNotesOpen, setVersionNotesOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [voiceWebhookEvents, setVoiceWebhookEvents] = useState<VoiceWebhookEvent[]>([]);
+  const [voiceSyncing, setVoiceSyncing] = useState(false);
+  const syncingVoiceRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -545,54 +550,179 @@ export default function App() {
   );
 
   // Sync queued Google Home / Alexa webhook commands into the active editable list
+  // Uses non-destructive peek -> Firestore write -> ack so items are never lost if saving fails.
   const syncVoiceQueue = useCallback(async (): Promise<number> => {
     if (!household?.voiceWebhookKey || !activeHouseholdId || !uid || !profile) return 0;
-    const targetList = activeEditableList;
-    if (!targetList) return 0;
+    if (syncingVoiceRef.current) return 0;
+    syncingVoiceRef.current = true;
+    setVoiceSyncing(true);
+
+    const token = household.voiceWebhookKey;
+    const prodOrigin = 'https://meu-mercado-app-five.vercel.app';
+    const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+    const originsToCheck =
+      currentOrigin && currentOrigin !== prodOrigin ? ['', prodOrigin] : [''];
+
+    let totalAdded = 0;
+    const mergedEvents = new Map<string, VoiceWebhookEvent>();
+    const pendingByOrigin: Array<{
+      origin: string;
+      entryIds: string[];
+      usedLegacyConsume: boolean;
+      items: Array<{ description: string; quantity: number; unit: ItemUnit; unitPrice: number }>;
+    }> = [];
 
     try {
-      const res = await fetch('/api/integrations/voice-queue/consume', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: household.voiceWebhookKey }),
-      });
-      if (!res.ok) return 0;
-      const data = (await res.json()) as {
-        entries?: Array<{
+      for (const origin of originsToCheck) {
+        let entries: Array<{
+          id: string;
           items: Array<{ description: string; quantity: number; unit: ItemUnit; unitPrice: number }>;
-        }>;
-      };
-      const flatItems = (data.entries || []).flatMap((e) => e.items || []);
-      if (flatItems.length === 0) return 0;
+        }> = [];
+        let usedLegacyConsume = false;
 
-      const resolved = resolveVoiceItemsWithCatalog(
-        flatItems,
-        effectiveCatalogItems,
-        voiceAverageLookup,
-      );
-      const existingForTarget = allItems.filter((i) => i.listId === targetList.id);
-      const added = await addManyItemsToActiveList(
-        activeHouseholdId,
-        targetList,
-        uid,
-        `${profile.displayName} (Voz)`,
-        resolved.map((r) => ({
-          description: r.description,
-          ean: r.ean,
-          quantity: r.quantity,
-          unit: r.unit,
-          unitPrice: r.unitPrice,
-          photoThumb: r.photoThumb,
-        })),
-        existingForTarget,
-        effectiveCatalogItems,
-      );
-      if (added > 0) {
-        showToast(`${added} item(ns) recebidos por comando de voz.`);
+        try {
+          const peekRes = await fetch(`${origin}/api/integrations/voice-queue/peek`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token }),
+          });
+          if (peekRes.ok) {
+            const data = (await peekRes.json()) as {
+              entries?: Array<{
+                id: string;
+                items: Array<{ description: string; quantity: number; unit: ItemUnit; unitPrice: number }>;
+              }>;
+              recentEvents?: VoiceWebhookEvent[];
+            };
+            entries = data.entries || [];
+            for (const evt of data.recentEvents || []) {
+              if (evt?.id) mergedEvents.set(evt.id, evt);
+            }
+          } else if (peekRes.status === 404) {
+            // Backwards compatibility with older backend deployments that only expose /consume
+            const consumeRes = await fetch(`${origin}/api/integrations/voice-queue/consume`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ token }),
+            });
+            if (consumeRes.ok) {
+              usedLegacyConsume = true;
+              const data = (await consumeRes.json()) as {
+                entries?: Array<{
+                  id: string;
+                  items: Array<{ description: string; quantity: number; unit: ItemUnit; unitPrice: number }>;
+                }>;
+              };
+              entries = data.entries || [];
+            }
+          }
+        } catch {
+          continue;
+        }
+
+        const flatItems = entries.flatMap((e) => e.items || []);
+        if (flatItems.length > 0) {
+          pendingByOrigin.push({
+            origin,
+            entryIds: entries.map((e) => e.id).filter(Boolean),
+            usedLegacyConsume,
+            items: flatItems,
+          });
+        }
       }
-      return added;
-    } catch {
-      return 0;
+
+      const allFlatItems = pendingByOrigin.flatMap((p) => p.items);
+      if (allFlatItems.length > 0) {
+        const resolved = resolveVoiceItemsWithCatalog(
+          allFlatItems,
+          effectiveCatalogItems,
+          voiceAverageLookup,
+        );
+        if (resolved.length > 0) {
+          const mappedItems = resolved.map((r) => ({
+            description: r.description,
+            ean: r.ean,
+            quantity: r.quantity,
+            unit: r.unit,
+            unitPrice: r.unitPrice,
+            photoThumb: r.photoThumb,
+          }));
+
+          if (activeEditableList) {
+            const existingForTarget = allItems.filter((i) => i.listId === activeEditableList.id);
+            totalAdded = await addManyItemsToActiveList(
+              activeHouseholdId,
+              activeEditableList,
+              uid,
+              `${profile.displayName} (Voz)`,
+              mappedItems,
+              existingForTarget,
+              effectiveCatalogItems,
+            );
+          } else {
+            const newListId = await createShoppingListWithItems(
+              activeHouseholdId,
+              uid,
+              `${profile.displayName} (Voz)`,
+              {
+                title: 'Lista por Voz',
+                supermarket: UNDEFINED_SUPERMARKET_LABEL,
+                purchaseDate: todayISO(),
+                source: 'voice',
+                status: 'active',
+              },
+              mappedItems.map((m) => ({ ...m, tempId: generateSafeId('vitem') })),
+              effectiveCatalogItems,
+            );
+            setSelectedListId(newListId);
+            totalAdded = mappedItems.length;
+          }
+
+          for (const batch of pendingByOrigin) {
+            if (batch.usedLegacyConsume || batch.entryIds.length === 0) continue;
+            try {
+              const ackRes = await fetch(`${batch.origin}/api/integrations/voice-queue/ack`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  token,
+                  entryIds: batch.entryIds,
+                }),
+              });
+              if (ackRes.ok) {
+                const ackData = (await ackRes.json()) as { recentEvents?: VoiceWebhookEvent[] };
+                for (const evt of ackData.recentEvents || []) {
+                  if (evt?.id) mergedEvents.set(evt.id, evt);
+                }
+              }
+            } catch {
+              // Non-fatal: items are already persisted in Firestore
+            }
+          }
+        }
+      }
+
+      if (mergedEvents.size > 0) {
+        const sortedEvents = Array.from(mergedEvents.values()).sort((a, b) =>
+          (b.receivedAt || '').localeCompare(a.receivedAt || ''),
+        );
+        setVoiceWebhookEvents(sortedEvents.slice(0, 15));
+      }
+
+      if (totalAdded > 0) {
+        showToast(
+          activeEditableList
+            ? `${totalAdded} item(ns) recebidos por comando de voz.`
+            : `Nova "Lista por Voz" criada com ${totalAdded} item(ns).`,
+        );
+      }
+      return totalAdded;
+    } catch (err) {
+      console.error('Voice queue sync failed:', err);
+      return totalAdded;
+    } finally {
+      syncingVoiceRef.current = false;
+      setVoiceSyncing(false);
     }
   }, [
     household?.voiceWebhookKey,
@@ -606,14 +736,35 @@ export default function App() {
     showToast,
   ]);
 
-  // Check voice webhook queue when returning focus to the app
+  // Automatically sync voice webhook queue on load, on focus/visibility return, and every 10s while visible
   useEffect(() => {
+    if (!household?.voiceWebhookKey || !activeHouseholdId || !uid || !profile || loadingData) return;
+
+    void syncVoiceQueue();
+
     const onFocus = () => {
       void syncVoiceQueue();
     };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void syncVoiceQueue();
+      }
+    };
+
     window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [syncVoiceQueue]);
+    document.addEventListener('visibilitychange', onVisibility);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncVoiceQueue();
+      }
+    }, 10000);
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(intervalId);
+    };
+  }, [household?.voiceWebhookKey, activeHouseholdId, uid, profile, loadingData, syncVoiceQueue]);
 
   const handleGoogleSignIn = async () => {
     setSigningIn(true);
@@ -1821,32 +1972,53 @@ export default function App() {
               household={household}
               isOwner={isOwner}
               activeList={activeEditableList}
+              recentWebhookEvents={voiceWebhookEvents}
+              syncingQueue={voiceSyncing}
               onAddParsedItems={async (items) => {
-                if (!activeHouseholdId || !uid || !activeEditableList) return;
+                if (!activeHouseholdId || !uid || !profile) return;
                 const resolved = resolveVoiceItemsWithCatalog(
                   items,
                   effectiveCatalogItems,
                   voiceAverageLookup,
                 );
-                const currentTargetItems = allItems.filter(
-                  (i) => i.listId === activeEditableList.id,
-                );
-                await addManyItemsToActiveList(
-                  activeHouseholdId,
-                  activeEditableList,
-                  uid,
-                  `${profile.displayName} (Voz)`,
-                  resolved.map((r) => ({
-                    description: r.description,
-                    ean: r.ean,
-                    quantity: r.quantity,
-                    unit: r.unit,
-                    unitPrice: r.unitPrice,
-                    photoThumb: r.photoThumb,
-                  })),
-                  currentTargetItems,
-                  effectiveCatalogItems,
-                );
+                const mapped = resolved.map((r) => ({
+                  description: r.description,
+                  ean: r.ean,
+                  quantity: r.quantity,
+                  unit: r.unit,
+                  unitPrice: r.unitPrice,
+                  photoThumb: r.photoThumb,
+                }));
+                if (activeEditableList) {
+                  const currentTargetItems = allItems.filter(
+                    (i) => i.listId === activeEditableList.id,
+                  );
+                  await addManyItemsToActiveList(
+                    activeHouseholdId,
+                    activeEditableList,
+                    uid,
+                    `${profile.displayName} (Voz)`,
+                    mapped,
+                    currentTargetItems,
+                    effectiveCatalogItems,
+                  );
+                } else {
+                  const newListId = await createShoppingListWithItems(
+                    activeHouseholdId,
+                    uid,
+                    `${profile.displayName} (Voz)`,
+                    {
+                      title: 'Lista por Voz',
+                      supermarket: UNDEFINED_SUPERMARKET_LABEL,
+                      purchaseDate: todayISO(),
+                      source: 'voice',
+                      status: 'active',
+                    },
+                    mapped.map((m) => ({ ...m, tempId: generateSafeId('vitem') })),
+                    effectiveCatalogItems,
+                  );
+                  setSelectedListId(newListId);
+                }
               }}
               onRegenerateVoiceKey={async () => {
                 if (!activeHouseholdId) return;

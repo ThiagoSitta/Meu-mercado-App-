@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { readFileSync, writeFileSync } from 'node:fs';
 import express from 'express';
 import { GoogleGenAI } from '@google/genai';
 
@@ -20,10 +21,133 @@ interface QueuedVoiceEntry {
   receivedAt: string;
 }
 
-// Bounded in-memory queue for Google Home / Alexa webhooks synced when the app is active
-const voiceQueues = new Map<string, QueuedVoiceEntry[]>();
+interface VoiceWebhookEventLog {
+  id: string;
+  source: 'google_home' | 'alexa' | 'webhook';
+  phrase: string;
+  items: ParsedReceiptItem[];
+  receivedAt: string;
+  status: 'queued' | 'synced' | 'ignored';
+  note?: string;
+}
+
+interface TokenVoiceBucket {
+  queue: QueuedVoiceEntry[];
+  history: VoiceWebhookEventLog[];
+  updatedAt: number;
+}
+
+// In-memory + /tmp + optional Upstash/Vercel KV store for Google Home / Alexa webhooks
+const voiceStore = new Map<string, TokenVoiceBucket>();
 const MAX_QUEUED_PER_TOKEN = 40;
+const MAX_HISTORY_PER_TOKEN = 15;
 const MAX_TOKENS_TRACKED = 500;
+const TMP_VOICE_STORE_PATH = '/tmp/meu-app-mercado-voice-store.json';
+
+function getKvConfig(): { url: string; token: string } | null {
+  const url = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').trim();
+  const token = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+  if (!url || !token) return null;
+  return { url: url.replace(/\/+$/, ''), token };
+}
+
+function hydrateVoiceStoreFromTmp(): void {
+  try {
+    const raw = readFileSync(TMP_VOICE_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as Record<string, TokenVoiceBucket>;
+    if (!parsed || typeof parsed !== 'object') return;
+    for (const [key, bucket] of Object.entries(parsed)) {
+      if (!bucket || typeof bucket !== 'object') continue;
+      if (!voiceStore.has(key)) {
+        voiceStore.set(key, {
+          queue: Array.isArray(bucket.queue) ? bucket.queue.slice(-MAX_QUEUED_PER_TOKEN) : [],
+          history: Array.isArray(bucket.history) ? bucket.history.slice(-MAX_HISTORY_PER_TOKEN) : [],
+          updatedAt: typeof bucket.updatedAt === 'number' ? bucket.updatedAt : Date.now(),
+        });
+      }
+    }
+  } catch {
+    // Ignore when /tmp file does not exist yet
+  }
+}
+
+function persistVoiceStoreToTmp(): void {
+  try {
+    const obj: Record<string, TokenVoiceBucket> = {};
+    for (const [key, bucket] of voiceStore.entries()) {
+      obj[key] = bucket;
+    }
+    writeFileSync(TMP_VOICE_STORE_PATH, JSON.stringify(obj), 'utf8');
+  } catch {
+    // Ignore read-only filesystem errors
+  }
+}
+
+hydrateVoiceStoreFromTmp();
+
+async function loadTokenBucket(token: string): Promise<TokenVoiceBucket> {
+  const kv = getKvConfig();
+  if (kv) {
+    try {
+      const res = await fetch(`${kv.url}/get/${encodeURIComponent(`voice_bucket:${token}`)}`, {
+        headers: { Authorization: `Bearer ${kv.token}` },
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { result?: string | null };
+        if (typeof data.result === 'string' && data.result) {
+          const parsed = JSON.parse(data.result) as TokenVoiceBucket;
+          const bucket: TokenVoiceBucket = {
+            queue: Array.isArray(parsed.queue) ? parsed.queue.slice(-MAX_QUEUED_PER_TOKEN) : [],
+            history: Array.isArray(parsed.history) ? parsed.history.slice(-MAX_HISTORY_PER_TOKEN) : [],
+            updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
+          };
+          voiceStore.set(token, bucket);
+          return bucket;
+        }
+      }
+    } catch {
+      // Fall back to in-memory /tmp store
+    }
+  }
+
+  hydrateVoiceStoreFromTmp();
+  const existing = voiceStore.get(token);
+  if (existing) return existing;
+  return { queue: [], history: [], updatedAt: Date.now() };
+}
+
+async function saveTokenBucket(token: string, bucket: TokenVoiceBucket): Promise<void> {
+  if (!voiceStore.has(token) && voiceStore.size >= MAX_TOKENS_TRACKED) {
+    const oldestKey = voiceStore.keys().next().value;
+    if (oldestKey) voiceStore.delete(oldestKey);
+  }
+  const normalized: TokenVoiceBucket = {
+    queue: bucket.queue.slice(-MAX_QUEUED_PER_TOKEN),
+    history: bucket.history.slice(-MAX_HISTORY_PER_TOKEN),
+    updatedAt: Date.now(),
+  };
+  voiceStore.set(token, normalized);
+  persistVoiceStoreToTmp();
+
+  const kv = getKvConfig();
+  if (kv) {
+    try {
+      await fetch(
+        `${kv.url}/set/${encodeURIComponent(`voice_bucket:${token}`)}?EX=604800`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${kv.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(normalized),
+        },
+      );
+    } catch {
+      // Ignore KV write errors; local cache already updated
+    }
+  }
+}
 
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -1121,51 +1245,226 @@ async function lookupProductPhoto(input: {
   };
 }
 
+const SERVER_PT_NUMBER_WORDS: Record<string, number> = {
+  um: 1,
+  uma: 1,
+  dois: 2,
+  duas: 2,
+  tres: 3,
+  três: 3,
+  quatro: 4,
+  cinco: 5,
+  seis: 6,
+  meia: 0.5,
+  meio: 0.5,
+  sete: 7,
+  oito: 8,
+  nove: 9,
+  dez: 10,
+  doze: 12,
+};
+
+function parseVoicePhraseLocalServer(phrase: string): ParsedReceiptItem[] {
+  const cleaned = phrase
+    .replace(
+      /^(ok\s+google|ei\s+google|hey\s+google|alexa|adicionar|colocar|incluir|botar|anotar|comprar|preciso\s+de|preciso|quero)\b[\s,:-]*/i,
+      '',
+    )
+    .replace(/\b(na\s+lista(\s+de\s+compras)?|no\s+mercado|no\s+meu\s+app\s+mercado)\b/gi, '')
+    .trim();
+
+  if (!cleaned) return [];
+
+  const rawChunks = cleaned
+    .split(/(?:\s*[,;]\s*|\s+\be\b\s+)/i)
+    .map((c) => c.trim())
+    .filter((c) => c.length >= 2);
+
+  const results: ParsedReceiptItem[] = [];
+  for (let chunk of rawChunks) {
+    let unitPrice = 0;
+    const priceMatch = chunk.match(/\b(?:a|por|de)\s*(?:r\$\s*)?(\d+(?:[.,]\d{1,2})?)\s*(?:reais)?$/i);
+    if (priceMatch) {
+      const val = Number.parseFloat(priceMatch[1].replace(',', '.'));
+      if (Number.isFinite(val) && val >= 0) {
+        unitPrice = Math.round(val * 100) / 100;
+        chunk = chunk.slice(0, priceMatch.index).trim();
+      }
+    }
+
+    let quantity = 1;
+    let unit = 'un';
+    const leadMatch = chunk.match(
+      /^(\d+(?:[.,]\d+)?|um|uma|dois|duas|tr[eê]s|quatro|cinco|seis|sete|oito|nove|dez|doze|meio|meia)\s*(kg|quilos?|kilos?|g|gramas?|l|lt|litros?|ml|pct|pacotes?|cx|caixas?|un|und|unidades?)?\s*(?:de\s+)?(.+)$/i,
+    );
+    if (leadMatch) {
+      const rawQtyToken = leadMatch[1].toLowerCase();
+      const parsedQty =
+        SERVER_PT_NUMBER_WORDS[rawQtyToken] ?? Number.parseFloat(rawQtyToken.replace(',', '.'));
+      if (Number.isFinite(parsedQty) && parsedQty > 0) {
+        quantity = Math.round(parsedQty * 1000) / 1000;
+      }
+      if (leadMatch[2]) {
+        unit = normalizeUnit(leadMatch[2]);
+      }
+      chunk = leadMatch[3].trim();
+    }
+
+    const description = chunk.replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (!description) continue;
+    const capitalized = description.charAt(0).toUpperCase() + description.slice(1);
+    results.push({
+      description: capitalized,
+      ean: '',
+      quantity,
+      unit,
+      unitPrice,
+    });
+  }
+  return results;
+}
+
 async function parseVoicePhraseWithGemini(phrase: string): Promise<ParsedReceiptItem[]> {
-  const ai = getAiClient();
-  const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
-    system_instruction:
-      'Você extrai itens de lista de supermercado a partir de comandos de voz em português do Brasil. ' +
-      'Retorne apenas JSON válido conforme o schema. Se o usuário não mencionar preço, use unitPrice: 0. ' +
-      'Se não mencionar quantidade, use quantity: 1. Use apenas unidades: un, kg, g, L, ml, pct, cx. ' +
-      'Normalize o nome do item com inicial maiúscula de forma clara e curta (ex: "Leite Integral", "Arroz 5kg").',
-    input: `Comando de voz do usuário: "${phrase}"`,
-    generation_config: { thinking_level: 'minimal' },
-    store: false,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: {
-        type: 'object',
-        properties: {
-          items: {
-            type: 'array',
+  try {
+    const ai = getAiClient();
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction:
+        'Você extrai itens de lista de supermercado a partir de comandos de voz em português do Brasil. ' +
+        'Retorne apenas JSON válido conforme o schema. Se o usuário não mencionar preço, use unitPrice: 0. ' +
+        'Se não mencionar quantidade, use quantity: 1. Use apenas unidades: un, kg, g, L, ml, pct, cx. ' +
+        'Normalize o nome do item com inicial maiúscula de forma clara e curta (ex: "Leite Integral", "Arroz 5kg").',
+      input: `Comando de voz do usuário: "${phrase}"`,
+      generation_config: { thinking_level: 'minimal' },
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
             items: {
-              type: 'object',
-              properties: {
-                description: { type: 'string' },
-                quantity: { type: 'number' },
-                unit: { type: 'string' },
-                unitPrice: { type: 'number' },
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  description: { type: 'string' },
+                  quantity: { type: 'number' },
+                  unit: { type: 'string' },
+                  unitPrice: { type: 'number' },
+                },
+                required: ['description', 'quantity', 'unit', 'unitPrice'],
               },
-              required: ['description', 'quantity', 'unit', 'unitPrice'],
             },
           },
+          required: ['items'],
         },
-        required: ['items'],
       },
-    },
-  });
+    });
 
-  const rawJson = interaction.output_text?.trim() || '{"items":[]}';
-  const parsed = JSON.parse(rawJson) as { items?: unknown };
-  return sanitizeItems(parsed.items);
+    const rawJson = interaction.output_text?.trim() || '{"items":[]}';
+    const parsed = JSON.parse(rawJson) as { items?: unknown };
+    const sanitized = sanitizeItems(parsed.items);
+    if (sanitized.length > 0) return sanitized;
+  } catch (err) {
+    console.warn('Gemini voice parse failed, falling back to local parser:', err);
+  }
+
+  return parseVoicePhraseLocalServer(phrase);
+}
+
+function parseWebhookBodyObject(rawBody: unknown): { body: Record<string, unknown>; rawText: string } {
+  if (rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)) {
+    return { body: rawBody as Record<string, unknown>, rawText: '' };
+  }
+  if (typeof rawBody === 'string') {
+    const trimmed = rawBody.trim();
+    if (!trimmed) return { body: {}, rawText: '' };
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { body: parsed as Record<string, unknown>, rawText: '' };
+        }
+      } catch {
+        // Fall through to rawText
+      }
+    }
+    return { body: {}, rawText: trimmed };
+  }
+  return { body: {}, rawText: '' };
+}
+
+function extractVoiceToken(req: express.Request, body: Record<string, unknown>): string {
+  const headerToken = typeof req.headers['x-voice-token'] === 'string' ? req.headers['x-voice-token'] : '';
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  const queryToken = typeof req.query.token === 'string' ? req.query.token : '';
+  return String(body.token ?? headerToken ?? bearerToken ?? queryToken ?? '').trim();
+}
+
+function extractVoicePhrase(
+  req: express.Request,
+  body: Record<string, unknown>,
+  rawText: string,
+): string {
+  const stringCandidates = [
+    body.phrase,
+    body.value1,
+    body.text,
+    body.item,
+    body.items,
+    body.command,
+    body.message,
+    body.query,
+    body.content,
+    body.value2,
+    body.value3,
+    req.query.phrase,
+    req.query.item,
+    req.query.text,
+    req.query.value1,
+  ];
+  for (const candidate of stringCandidates) {
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim().slice(0, 400);
+    }
+  }
+
+  if (body.request && typeof body.request === 'object') {
+    const alexaReq = body.request as Record<string, unknown>;
+    const intent = alexaReq.intent as Record<string, unknown> | undefined;
+    const slots = intent?.slots as Record<string, { value?: string }> | undefined;
+    const slotValue =
+      slots?.item?.value ||
+      slots?.phrase?.value ||
+      slots?.product?.value ||
+      slots?.query?.value ||
+      '';
+    if (slotValue.trim()) return slotValue.trim().slice(0, 400);
+  }
+
+  if (rawText) return rawText.slice(0, 400);
+  return '';
 }
 
 export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: '15mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+  app.use(express.text({ type: ['text/plain', 'text/*'], limit: '1mb' }));
+
+  // Allow cross-origin calls to voice webhook & queue sync endpoints (IFTTT, Alexa, Shortcuts, PWA)
+  app.use('/api/integrations', (_req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-voice-token, Authorization');
+    if (_req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, version: '1.0', service: 'meu-app-mercado-api' });
@@ -1330,68 +1629,108 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Webhook endpoint for Google Home (IFTTT / Assistant Routines) and Amazon Alexa
-  app.post('/api/integrations/voice-webhook', async (req, res) => {
+  // Webhook endpoint for Google Home (IFTTT / Assistant Routines / Shortcuts) and Amazon Alexa
+  const handleVoiceWebhook = async (req: express.Request, res: express.Response) => {
     try {
-      const body = (req.body ?? {}) as Record<string, unknown>;
-      const headerToken = typeof req.headers['x-voice-token'] === 'string' ? req.headers['x-voice-token'] : '';
-      const token = String(body.token ?? headerToken ?? '').trim();
+      const { body, rawText } = parseWebhookBodyObject(req.body);
+      const token = extractVoiceToken(req, body);
 
       if (!/^[a-zA-Z0-9_-]{12,64}$/.test(token)) {
         res.status(401).json({ error: 'Token de integração inválido ou ausente.' });
         return;
       }
 
-      let phrase = '';
-      if (typeof body.phrase === 'string') {
-        phrase = body.phrase;
-      } else if (typeof body.value1 === 'string') {
-        phrase = body.value1;
-      } else if (body.request && typeof body.request === 'object') {
-        const alexaReq = body.request as Record<string, unknown>;
-        const intent = alexaReq.intent as Record<string, unknown> | undefined;
-        const slots = intent?.slots as Record<string, { value?: string }> | undefined;
-        phrase = slots?.item?.value || slots?.phrase?.value || '';
-      }
+      const rawSource = String(body.source ?? req.query.source ?? 'webhook').toLowerCase();
+      const source: 'google_home' | 'alexa' | 'webhook' =
+        rawSource === 'alexa' ? 'alexa' : rawSource === 'google_home' ? 'google_home' : 'webhook';
 
-      phrase = phrase.trim().slice(0, 400);
+      const phrase = extractVoicePhrase(req, body, rawText);
+      const nowIso = new Date().toISOString();
+      const entryId = `v_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
       if (!phrase) {
+        const bucket = await loadTokenBucket(token);
+        bucket.history.push({
+          id: entryId,
+          source,
+          phrase: '(vazio)',
+          items: [],
+          receivedAt: nowIso,
+          status: 'ignored',
+          note: 'O webhook chegou com o campo phrase vazio. Verifique o Body do IFTTT.',
+        });
+        await saveTokenBucket(token, bucket);
         res.status(400).json({ error: 'Frase do comando não encontrada no payload.' });
         return;
       }
 
-      const rawSource = String(body.source ?? 'webhook').toLowerCase();
-      const source: 'google_home' | 'alexa' | 'webhook' =
-        rawSource === 'alexa' ? 'alexa' : rawSource === 'google_home' ? 'google_home' : 'webhook';
+      // Detect un-replaced IFTTT template variables like "{{TextField}}"
+      if (/\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}/.test(phrase)) {
+        const bucket = await loadTokenBucket(token);
+        const warning =
+          'O IFTTT enviou a variável literal "' +
+          phrase +
+          '" sem substituir pelo item falado. No Google Assistente v2 ("Activate scene"), coloque o produto fixo no JSON (ex: "phrase": "2 litros de leite") ou use Atalhos/MacroDroid para ditar itens livres.';
+        bucket.history.push({
+          id: entryId,
+          source,
+          phrase,
+          items: [],
+          receivedAt: nowIso,
+          status: 'ignored',
+          note: warning,
+        });
+        await saveTokenBucket(token, bucket);
+        res.json({
+          ok: false,
+          warning,
+          speech: 'O comando chegou sem o nome do item. Verifique o campo phrase no IFTTT.',
+          items: [],
+          queuedCount: bucket.queue.length,
+        });
+        return;
+      }
 
       const items = await parseVoicePhraseWithGemini(phrase);
+      const bucket = await loadTokenBucket(token);
 
       if (items.length > 0) {
-        if (!voiceQueues.has(token) && voiceQueues.size >= MAX_TOKENS_TRACKED) {
-          const oldestKey = voiceQueues.keys().next().value;
-          if (oldestKey) voiceQueues.delete(oldestKey);
-        }
-        const existingQueue = voiceQueues.get(token) ?? [];
-        existingQueue.push({
-          id: `v_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        const queuedEntry: QueuedVoiceEntry = {
+          id: entryId,
           source,
           phrase,
           items,
-          receivedAt: new Date().toISOString(),
+          receivedAt: nowIso,
+        };
+        bucket.queue.push(queuedEntry);
+        bucket.history.push({
+          ...queuedEntry,
+          status: 'queued',
         });
-        voiceQueues.set(token, existingQueue.slice(-MAX_QUEUED_PER_TOKEN));
+      } else {
+        bucket.history.push({
+          id: entryId,
+          source,
+          phrase,
+          items: [],
+          receivedAt: nowIso,
+          status: 'ignored',
+          note: 'Nenhum produto foi identificado nessa frase.',
+        });
       }
+      await saveTokenBucket(token, bucket);
 
       const itemSummary = items.map((i) => `${i.quantity} ${i.unit} de ${i.description}`).join(', ');
-      const speech = items.length > 0
-        ? `Pronto! Adicionei ${itemSummary} na sua lista do Meu App Mercado.`
-        : 'Não consegui identificar os itens nesse comando. Tente falar o produto e a quantidade.';
+      const speech =
+        items.length > 0
+          ? `Pronto! Adicionei ${itemSummary} na sua lista do Meu App Mercado.`
+          : 'Não consegui identificar os itens nesse comando. Tente falar o produto e a quantidade.';
 
       res.json({
-        ok: true,
+        ok: items.length > 0,
         speech,
         items,
-        queuedCount: (voiceQueues.get(token) ?? []).length,
+        queuedCount: bucket.queue.length,
         version: '1.0',
         response: {
           outputSpeech: {
@@ -1406,7 +1745,10 @@ export function createApiApp(): express.Express {
       console.error('Voice webhook error:', err);
       res.status(500).json({ error: message });
     }
-  });
+  };
+
+  app.post('/api/integrations/voice-webhook', handleVoiceWebhook);
+  app.get('/api/integrations/voice-webhook', handleVoiceWebhook);
 
   // Automatic EAN, manufacturer, and product photo lookup using Bluesoft Cosmos + Google Search + Open Food Facts
   app.post('/api/fetch-product-photo', async (req, res) => {
@@ -1457,17 +1799,82 @@ export function createApiApp(): express.Express {
     }
   });
 
-  // Poll/consume queued Google Home / Alexa items for the authenticated household token
-  app.post('/api/integrations/voice-queue/consume', (req, res) => {
-    const body = (req.body ?? {}) as { token?: unknown };
-    const token = typeof body.token === 'string' ? body.token.trim() : '';
-    if (!/^[a-zA-Z0-9_-]{12,64}$/.test(token)) {
-      res.status(400).json({ error: 'Token inválido.' });
-      return;
+  // Non-destructive peek for pending voice commands + recent webhook history
+  app.post('/api/integrations/voice-queue/peek', async (req, res) => {
+    try {
+      const { body } = parseWebhookBodyObject(req.body);
+      const token = extractVoiceToken(req, body);
+      if (!/^[a-zA-Z0-9_-]{12,64}$/.test(token)) {
+        res.status(400).json({ error: 'Token inválido.' });
+        return;
+      }
+      const bucket = await loadTokenBucket(token);
+      res.json({
+        entries: bucket.queue,
+        recentEvents: [...bucket.history].reverse(),
+        storageMode: getKvConfig() ? 'kv' : 'ephemeral',
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Erro ao consultar fila de voz.';
+      res.status(500).json({ error: message });
     }
-    const entries = voiceQueues.get(token) ?? [];
-    voiceQueues.delete(token);
-    res.json({ entries });
+  });
+
+  // Acknowledge specific voice entries only after the client successfully saved them to Firestore
+  app.post('/api/integrations/voice-queue/ack', async (req, res) => {
+    try {
+      const { body } = parseWebhookBodyObject(req.body);
+      const token = extractVoiceToken(req, body);
+      if (!/^[a-zA-Z0-9_-]{12,64}$/.test(token)) {
+        res.status(400).json({ error: 'Token inválido.' });
+        return;
+      }
+      const ids = Array.isArray(body.entryIds)
+        ? body.entryIds.filter((x): x is string => typeof x === 'string')
+        : [];
+      const ackSet = new Set(ids);
+      const bucket = await loadTokenBucket(token);
+      bucket.queue = bucket.queue.filter((entry) => !ackSet.has(entry.id));
+      bucket.history = bucket.history.map((evt) =>
+        ackSet.has(evt.id) ? { ...evt, status: 'synced' } : evt,
+      );
+      await saveTokenBucket(token, bucket);
+      res.json({
+        ok: true,
+        pendingCount: bucket.queue.length,
+        recentEvents: [...bucket.history].reverse(),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Erro ao confirmar fila de voz.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  // Backwards-compatible consume endpoint
+  app.post('/api/integrations/voice-queue/consume', async (req, res) => {
+    try {
+      const { body } = parseWebhookBodyObject(req.body);
+      const token = extractVoiceToken(req, body);
+      if (!/^[a-zA-Z0-9_-]{12,64}$/.test(token)) {
+        res.status(400).json({ error: 'Token inválido.' });
+        return;
+      }
+      const bucket = await loadTokenBucket(token);
+      const entries = [...bucket.queue];
+      const consumedIds = new Set(entries.map((e) => e.id));
+      bucket.queue = [];
+      bucket.history = bucket.history.map((evt) =>
+        consumedIds.has(evt.id) ? { ...evt, status: 'synced' } : evt,
+      );
+      await saveTokenBucket(token, bucket);
+      res.json({
+        entries,
+        recentEvents: [...bucket.history].reverse(),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Erro ao consumir fila de voz.';
+      res.status(500).json({ error: message });
+    }
   });
 
   return app;
