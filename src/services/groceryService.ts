@@ -46,6 +46,7 @@ import {
   UNDEFINED_SUPERMARKET_LABEL,
 } from '../utils/format';
 import { findBestCatalogMatchForVoice } from '../utils/catalogMatcher';
+import { buildMergedCatalogPreview } from '../utils/catalogDuplicates';
 
 function computeTotals(items: Array<{ quantity: number; unitPrice: number }>) {
   const itemCount = items.length;
@@ -1266,6 +1267,182 @@ export async function deleteCatalogItem(householdId: string, catalogId: string):
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
+}
+
+export async function mergeCatalogItems(
+  householdId: string,
+  primary: CatalogItem,
+  duplicates: CatalogItem[],
+  allListItems: ShoppingItem[],
+): Promise<{ mergedCount: number; updatedHistoryItems: number; mergedDescription: string }> {
+  const uniqueDuplicates = duplicates.filter((d) => d.id !== primary.id);
+  if (uniqueDuplicates.length === 0) {
+    return { mergedCount: 0, updatedHistoryItems: 0, mergedDescription: primary.description };
+  }
+
+  const path = `households/${householdId}/catalogItems/${primary.id}`;
+  const merged = buildMergedCatalogPreview(primary, uniqueDuplicates);
+  const finalDescription = merged.description.trim().slice(0, 120) || primary.description;
+  const finalNormalizedKey = normalizeProductKey(finalDescription);
+  const finalEan = normalizeEan(merged.ean);
+  const finalUnit = normalizeUnit(merged.defaultUnit);
+  const finalPhoto = (merged.photoThumb || '').slice(0, 60000);
+  const cleanPackQty = sanitizePackQuantity(finalUnit, merged.packQuantity);
+  const cleanWeightKg = sanitizeWeightKg(finalUnit, merged.weightKg);
+
+  // Sync localStorage packQuantity / weightKg for primary and clear duplicates
+  setLocalPackQuantity(householdId, primary.id, cleanPackQty);
+  setLocalWeightKg(householdId, primary.id, cleanWeightKg);
+  for (const dup of uniqueDuplicates) {
+    setLocalPackQuantity(householdId, dup.id, undefined);
+    setLocalWeightKg(householdId, dup.id, undefined);
+  }
+
+  // Collect all EANs and normalized keys from primary + duplicates to locate every historical purchase record
+  const mergedItemsAll = [primary, ...uniqueDuplicates];
+  const sourceEans = new Set<string>();
+  const sourceKeys = new Set<string>();
+  for (const cat of mergedItemsAll) {
+    const clean = normalizeEan(cat.ean);
+    if (clean.length >= 4) sourceEans.add(clean);
+    if (cat.normalizedKey) sourceKeys.add(cat.normalizedKey);
+    const derivedKey = normalizeProductKey(cat.description);
+    if (derivedKey) sourceKeys.add(derivedKey);
+  }
+  if (finalEan.length >= 4) sourceEans.add(finalEan);
+  if (finalNormalizedKey) sourceKeys.add(finalNormalizedKey);
+
+  // Determine which purchase history records need harmonizing so price comparisons & averages stay 100% unified
+  const useEanMatch = finalEan.length >= 4;
+  const itemsToHarmonize = allListItems.filter((it) => {
+    const itemEan = normalizeEan(it.ean);
+    const matchesEan = itemEan.length >= 4 && sourceEans.has(itemEan);
+    const matchesKey = sourceKeys.has(it.normalizedKey);
+    if (!matchesEan && !matchesKey) return false;
+
+    const currentPhoto = it.photoThumb || '';
+    const needsPhoto = Boolean(finalPhoto) && currentPhoto === '';
+
+    if (useEanMatch) {
+      return itemEan !== finalEan || needsPhoto;
+    }
+    return it.normalizedKey !== finalNormalizedKey || itemEan !== finalEan || needsPhoto;
+  });
+
+  // 1. Update primary catalog document + delete duplicate catalog documents atomically
+  const buildPrimaryPayload = (includeOptionalFields: boolean): Record<string, unknown> => {
+    const payload: Record<string, unknown> = {
+      description: finalDescription,
+      normalizedKey: finalNormalizedKey,
+      ean: finalEan,
+      brand: merged.brand.trim().slice(0, 80),
+      category: merged.category.trim().slice(0, 60),
+      defaultUnit: finalUnit,
+      lastUnitPrice: roundMoney(merged.lastUnitPrice),
+      photoThumb: finalPhoto,
+      updatedAt: serverTimestamp(),
+    };
+    if (includeOptionalFields) {
+      if (cleanPackQty !== undefined) {
+        payload.packQuantity = cleanPackQty;
+      } else if (primary.packQuantity !== undefined) {
+        payload.packQuantity = deleteField();
+      }
+      if (cleanWeightKg !== undefined) {
+        payload.weightKg = cleanWeightKg;
+      } else if (primary.weightKg !== undefined) {
+        payload.weightKg = deleteField();
+      }
+    }
+    return payload;
+  };
+
+  const commitCatalogConsolidation = async (includeOptionalFields: boolean) => {
+    // Chunk duplicate deletions if unusually large (keep <= 350 ops per batch)
+    const firstChunkDups = uniqueDuplicates.slice(0, 340);
+    const restDups = uniqueDuplicates.slice(340);
+
+    const batch = writeBatch(db);
+    batch.update(
+      doc(db, 'households', householdId, 'catalogItems', primary.id),
+      buildPrimaryPayload(includeOptionalFields),
+    );
+    for (const dup of firstChunkDups) {
+      batch.delete(doc(db, 'households', householdId, 'catalogItems', dup.id));
+    }
+    await batch.commit();
+
+    for (let i = 0; i < restDups.length; i += 350) {
+      const extraBatch = writeBatch(db);
+      for (const dup of restDups.slice(i, i + 350)) {
+        extraBatch.delete(doc(db, 'households', householdId, 'catalogItems', dup.id));
+      }
+      await extraBatch.commit();
+    }
+  };
+
+  const hasOptionalChange =
+    cleanPackQty !== undefined ||
+    primary.packQuantity !== undefined ||
+    cleanWeightKg !== undefined ||
+    primary.weightKg !== undefined;
+
+  try {
+    await commitCatalogConsolidation(hasOptionalChange);
+  } catch (error) {
+    if (hasOptionalChange && isFirestorePermissionError(error)) {
+      try {
+        await commitCatalogConsolidation(false);
+      } catch (retryError) {
+        handleFirestoreError(retryError, OperationType.UPDATE, path);
+      }
+    } else {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+
+  // 2. Harmonize historical shopping list items without ever altering prices, quantities, units, or supermarkets
+  if (itemsToHarmonize.length > 0) {
+    const itemsPath = `households/${householdId}/items`;
+    try {
+      for (let i = 0; i < itemsToHarmonize.length; i += 350) {
+        const chunk = itemsToHarmonize.slice(i, i + 350);
+        const batch = writeBatch(db);
+        for (const item of chunk) {
+          const itemRef = doc(db, 'households', householdId, 'items', item.id);
+          const nextPhoto = item.photoThumb || finalPhoto || '';
+          if (useEanMatch) {
+            batch.update(itemRef, {
+              ean: finalEan,
+              photoThumb: nextPhoto,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            batch.update(itemRef, {
+              description: finalDescription,
+              normalizedKey: finalNormalizedKey,
+              ean: finalEan,
+              quantity: item.quantity,
+              unit: item.unit,
+              unitPrice: item.unitPrice,
+              totalPrice: item.totalPrice,
+              photoThumb: nextPhoto,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+        await batch.commit();
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, itemsPath);
+    }
+  }
+
+  return {
+    mergedCount: uniqueDuplicates.length,
+    updatedHistoryItems: itemsToHarmonize.length,
+    mergedDescription: finalDescription,
+  };
 }
 
 export async function upsertCatalogItemsFromEntries(

@@ -3,6 +3,7 @@ import {
   Barcode,
   Building2,
   Camera,
+  GitMerge,
   Image as ImageIcon,
   Loader2,
   Package,
@@ -18,7 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { CatalogItem, ItemUnit, ProductCategory, ShoppingItem } from '../types';
+import type { CatalogItem, ItemUnit, ProductCategory, ShoppingItem, ShoppingList } from '../types';
 import { ALLOWED_UNITS } from '../types';
 import {
   formatBRL,
@@ -30,10 +31,16 @@ import {
 } from '../utils/format';
 import { compressImageToThumbnail } from '../utils/imageThumb';
 import { fetchProductPhotoFromWeb, lookupManufacturerByEan } from '../utils/productPhoto';
+import {
+  buildCatalogHistoryMap,
+  detectDuplicateCatalogGroups,
+} from '../utils/catalogDuplicates';
+import { CatalogMergeModal, type MergeResult } from './CatalogMergeModal';
 
 interface Props {
   catalogItems: CatalogItem[];
   allListItems: ShoppingItem[];
+  lists: ShoppingList[];
   categoryOptions: string[];
   initialCategoryFilter?: string;
   onClearCategoryFilter?: () => void;
@@ -69,6 +76,7 @@ interface Props {
     options?: { silent?: boolean },
   ) => Promise<number>;
   onDeleteItem: (catalogId: string) => Promise<void>;
+  onMergeItems: (primary: CatalogItem, duplicates: CatalogItem[]) => Promise<MergeResult>;
   onSyncFromLists: () => Promise<{ created: number; updated: number }>;
   onQuickAddToActiveList?: (item: CatalogItem) => Promise<void>;
 }
@@ -78,6 +86,7 @@ type FilterMode = 'all' | 'with_ean' | 'no_ean' | 'no_photo';
 export const CatalogItemsView: React.FC<Props> = ({
   catalogItems,
   allListItems,
+  lists,
   categoryOptions,
   initialCategoryFilter = '',
   onClearCategoryFilter,
@@ -89,6 +98,7 @@ export const CatalogItemsView: React.FC<Props> = ({
   onCreateItem,
   onUpdateItem,
   onDeleteItem,
+  onMergeItems,
   onSyncFromLists,
   onQuickAddToActiveList,
 }) => {
@@ -98,6 +108,7 @@ export const CatalogItemsView: React.FC<Props> = ({
   const [syncing, setSyncing] = useState(false);
   const [addingId, setAddingId] = useState<string | null>(null);
   const [confirmDeleteItem, setConfirmDeleteItem] = useState<CatalogItem | null>(null);
+  const [mergeModalOpen, setMergeModalOpen] = useState(false);
   const [previewPhoto, setPreviewPhoto] = useState<{ src: string; title: string } | null>(null);
   const [inlineError, setInlineError] = useState<string | null>(null);
 
@@ -223,6 +234,16 @@ export const CatalogItemsView: React.FC<Props> = ({
     const withPhoto = catalogItems.filter((c) => Boolean(c.photoThumb)).length;
     return { total: catalogItems.length, withEan, withPhoto };
   }, [catalogItems]);
+
+  const catalogHistoryMap = useMemo(
+    () => buildCatalogHistoryMap(catalogItems, allListItems, lists),
+    [catalogItems, allListItems, lists],
+  );
+
+  const duplicateGroups = useMemo(
+    () => detectDuplicateCatalogGroups(catalogItems, catalogHistoryMap),
+    [catalogItems, catalogHistoryMap],
+  );
 
   // Check if there are items in shopping lists not yet registered in catalog
   const unsyncedCount = useMemo(() => {
@@ -890,6 +911,28 @@ export const CatalogItemsView: React.FC<Props> = ({
                 : 'Sincronizar das compras'}
             </button>
           )}
+          {catalogItems.length >= 2 && (
+            <button
+              type="button"
+              disabled={anyBatchRunning}
+              onClick={() => setMergeModalOpen(true)}
+              title="Combinar itens duplicados ou parecidos preservando todo o histórico de compras e comparativos"
+              className={`min-h-[42px] inline-flex items-center gap-1.5 rounded-xl border px-3.5 text-xs font-semibold disabled:opacity-60 whitespace-nowrap transition-colors ${
+                duplicateGroups.length > 0
+                  ? 'border-amber-300 bg-amber-50/95 text-amber-900 hover:bg-amber-100'
+                  : 'border-slate-200 bg-white/90 text-slate-800 hover:bg-white'
+              }`}
+            >
+              <GitMerge
+                className={`w-4 h-4 ${
+                  duplicateGroups.length > 0 ? 'text-amber-600' : 'text-emerald-600'
+                }`}
+              />
+              {duplicateGroups.length > 0
+                ? `Combinar itens (${duplicateGroups.length})`
+                : 'Combinar itens'}
+            </button>
+          )}
           <button
             type="button"
             onClick={openCreateModal}
@@ -900,6 +943,31 @@ export const CatalogItemsView: React.FC<Props> = ({
           </button>
         </div>
       </div>
+
+      {/* Duplicate items suggestion banner */}
+      {duplicateGroups.length > 0 && !anyBatchRunning && (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50/85 backdrop-blur-sm px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-2.5 text-xs text-amber-950">
+            <GitMerge className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+            <span>
+              Encontramos{' '}
+              <strong>
+                {duplicateGroups.length} grupo{duplicateGroups.length > 1 ? 's' : ''}
+              </strong>{' '}
+              de itens com mesmo EAN ou descrição parecida. Você pode combiná-los sem perder
+              nenhum histórico ou comparativo entre mercados.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMergeModalOpen(true)}
+            className="min-h-[36px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-amber-600 px-3.5 text-xs font-semibold text-white hover:bg-amber-700 shrink-0 whitespace-nowrap"
+          >
+            <GitMerge className="w-3.5 h-3.5" />
+            Revisar e combinar
+          </button>
+        </div>
+      )}
 
       {/* Live Batch EAN Discovery Progress */}
       {batchFetchingEans && eanBatchProgress && (
@@ -1882,6 +1950,15 @@ export const CatalogItemsView: React.FC<Props> = ({
           </div>
         </div>
       )}
+      {/* Merge Duplicate Items Modal */}
+      <CatalogMergeModal
+        open={mergeModalOpen}
+        onClose={() => setMergeModalOpen(false)}
+        catalogItems={catalogItems}
+        groups={duplicateGroups}
+        historyMap={catalogHistoryMap}
+        onMergeGroup={onMergeItems}
+      />
     </div>
   );
 };

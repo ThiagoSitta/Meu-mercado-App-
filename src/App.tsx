@@ -59,6 +59,7 @@ import {
   finalizeShoppingList,
   joinFamilyByInviteCode,
   loadSampleFourPurchases,
+  mergeCatalogItems,
   readLocalPackQuantities,
   readLocalWeightKgMap,
   reconcileAndFinalizeShoppingList,
@@ -1784,6 +1785,7 @@ export default function App() {
             <CatalogItemsView
               catalogItems={effectiveCatalogItems}
               allListItems={allItems}
+              lists={lists}
               categoryOptions={categoryOptions}
               initialCategoryFilter={catalogCategoryFilter}
               onClearCategoryFilter={() => setCatalogCategoryFilter('')}
@@ -1823,6 +1825,28 @@ export default function App() {
                 await deleteCatalogItem(activeHouseholdId, catalogId);
                 setPackQtyVersion((v) => v + 1);
                 showToast('Item removido do cadastro.');
+              }}
+              onMergeItems={async (primary, duplicates) => {
+                if (!activeHouseholdId) {
+                  return {
+                    mergedCount: 0,
+                    updatedHistoryItems: 0,
+                    mergedDescription: primary.description,
+                  };
+                }
+                const res = await mergeCatalogItems(
+                  activeHouseholdId,
+                  primary,
+                  duplicates,
+                  allItems,
+                );
+                setPackQtyVersion((v) => v + 1);
+                showToast(
+                  res.updatedHistoryItems > 0
+                    ? `${res.mergedCount + 1} itens combinados em "${res.mergedDescription}" (${res.updatedHistoryItems} registro(s) de compras unificados).`
+                    : `${res.mergedCount + 1} itens combinados em "${res.mergedDescription}".`,
+                );
+                return res;
               }}
               onSyncFromLists={async () => {
                 if (!activeHouseholdId || !uid) return { created: 0, updated: 0 };
