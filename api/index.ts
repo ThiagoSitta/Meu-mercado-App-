@@ -1486,7 +1486,7 @@ export function createApiApp(): express.Express {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, version: '2.1', service: 'meu-app-mercado-api' });
+    res.json({ ok: true, version: '2.2', service: 'meu-app-mercado-api' });
   });
 
   // Parse PDF or Image grocery receipt via Gemini multimodal Interactions API

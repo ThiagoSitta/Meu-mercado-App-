@@ -829,6 +829,14 @@ export default function App() {
             <span className="text-lg font-bold tracking-tight text-slate-900">
               Meu App Mercado
             </span>
+            <button
+              type="button"
+              onClick={() => setVersionNotesOpen(true)}
+              title="Ver notas da versão"
+              className="rounded-md bg-emerald-50 border border-emerald-200/80 px-1.5 py-0.5 text-[11px] font-mono font-semibold tabular-nums text-emerald-700 hover:bg-emerald-100 transition-colors"
+            >
+              v{APP_VERSION}
+            </button>
           </div>
           <PWAInstallButton compact />
         </header>
@@ -1492,19 +1500,30 @@ export default function App() {
 
       {/* Main Column */}
       <div className="relative z-10 flex-1 lg:pl-60 flex flex-col min-w-0">
-        {/* Top Bar (52px mobile / 64px desktop) */}
-        <header className="sticky top-0 z-20 h-14 lg:h-16 bg-white/78 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-6 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-2.5 min-w-0">
+        {/* Top Bar (56px mobile / 64px desktop) */}
+        <header className="sticky top-0 z-20 h-14 lg:h-16 bg-white/78 backdrop-blur-md border-b border-slate-200/80 px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
             <span className="lg:hidden w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
               <ShoppingBasket className="w-4 h-4" />
             </span>
             <div className="min-w-0">
-              <h1 className="text-sm sm:text-base font-bold text-slate-900 truncate">
-                <span className="lg:hidden">Meu App Mercado</span>
-                <span className="hidden lg:inline">
-                  {navItems.find((n) => n.id === activeTab)?.label}
-                </span>
-              </h1>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <h1 className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                  <span className="lg:hidden">Meu App Mercado</span>
+                  <span className="hidden lg:inline">
+                    {navItems.find((n) => n.id === activeTab)?.label}
+                  </span>
+                </h1>
+                <button
+                  type="button"
+                  onClick={() => setVersionNotesOpen(true)}
+                  title="Ver notas da versão"
+                  aria-label={`Versão ${APP_VERSION} — ver notas da versão`}
+                  className="lg:hidden shrink-0 rounded-md bg-emerald-50 border border-emerald-200/80 px-1.5 py-0.5 text-[10px] font-mono font-semibold tabular-nums text-emerald-700 hover:bg-emerald-100 transition-colors"
+                >
+                  v{APP_VERSION}
+                </button>
+              </div>
               <p className="hidden sm:block text-[11px] text-slate-500 truncate">
                 {household?.name || 'Minha Casa'} · {members.length}{' '}
                 {members.length === 1 ? 'membro' : 'membros'}
@@ -1512,14 +1531,15 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setImportModalOpen(true)}
-              className="min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors whitespace-nowrap"
+              className="min-h-[38px] sm:min-h-[40px] inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-2.5 sm:px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors whitespace-nowrap"
             >
               <FileUp className="w-4 h-4" />
-              <span>Importar XML/PDF</span>
+              <span className="hidden sm:inline">Importar XML/PDF</span>
+              <span className="sm:hidden">XML/PDF</span>
             </button>
             <button
               type="button"
